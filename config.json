@@ -1,0 +1,34 @@
+{
+    "camera": {
+        "cam_id": "DEV_000A471C1C32",
+        "timeout": 10000,
+        "binning": 1,
+        "roi": [4512, 4512, 0, 0],
+        "exposure_time": 3200,
+        "gain": 0
+    },
+    "zaber_x": {
+        "serial_number": 143473,
+        "port": "55550",
+        "baud_rate": 115200,
+        "host": "zaber-145389.local"
+    },
+    
+    "zaber_y": {
+        "serial_number": 146783,
+        "port": "55550",
+        "baud_rate": 115200,
+        "host": "zaber-145389.local"
+    },
+    
+    "zaber_z": {
+        "serial_number": 134841,
+        "port": "55550",
+        "baud_rate": 115200,
+        "host": "zaber-145389.local"
+    },
+
+    "well_origin_x": 49.32,
+    "well_origin_y": 18.72,
+    "spacing": 7.575
+}
