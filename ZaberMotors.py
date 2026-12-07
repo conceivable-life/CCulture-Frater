@@ -242,6 +242,12 @@ class LinearZaber(Zaber):
         """Current position (mm)"""
         return float(self._axis.get_position(self._length_units))
 
+    def get_travel_range(self) -> tuple[float, float]:
+        """Lowest and highest positions the axis can reach (mm)"""
+        lowest = self._axis.settings.get("limit.min", self._length_units)
+        highest = self._axis.settings.get("limit.max", self._length_units)
+        return (lowest, highest)
+
     def get_max_speed(self) -> float:
         """Max speed used for moves (mm/s)"""
         return float(self._axis.settings.get("maxspeed", self._velocity_units))
