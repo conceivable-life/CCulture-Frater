@@ -16,9 +16,9 @@ import json
 CONFIG_PATH = Path(__file__).with_name("config.json")
 
 # Positions (mm) each motor moves to in test_zaber_movement. Edit these.
-TARGET_X = 0.0
-TARGET_Y = 0.0
-TARGET_Z = 0.0
+TARGET_X = 48
+TARGET_Y = 17
+TARGET_Z = 15
 
 MOTOR_NAMES = ("zaber_x", "zaber_y", "zaber_z")
 
@@ -43,6 +43,8 @@ def test_camera(seconds: float = 5):
     """Connects to the camera, shows the stream for a few seconds, then stops it."""
     config = _load_config()
     camera = CameraAlvium(**config["camera"])
+    camera.framerate = 5
+    sleep(0.5)
     camera.show_stream()
     sleep(seconds)
     camera.stop_stream()
@@ -73,7 +75,7 @@ def test_zaber_movement():
         controller.close()
     print("Zaber movement test done")
 
-def test_autofocus(distance: float = 0.3):
+def test_autofocus(distance: float = 0.2):
     """
     Opens the camera stream and looks for the specimen where the stage is now (CellDetection,
     settings from Routine.py). If found, sets the ROI on it and autofocuses from
@@ -89,7 +91,6 @@ def test_autofocus(distance: float = 0.3):
     z_motor = motors["zaber_z"]
     try:
         camera.show_stream()
-        camera.ROI = R.FULL_ROI
         sleep(R.SETTLE_TIME)
 
         confidence, roi, _ = R._find_specimen(camera)
@@ -100,6 +101,7 @@ def test_autofocus(distance: float = 0.3):
 
         camera.ROI = roi
         sleep(R.SETTLE_TIME)
+        print(f"FPS: {camera.framerate}fps")
         current_z = z_motor.get_position()
         autofocus = AutofocusSystem(camera, z_motor, R.Z_TRAVEL_VELOCITY, R.Z_TRAVEL_ACCELERATION)
         best_z = autofocus.standard_autofocus(
@@ -108,6 +110,8 @@ def test_autofocus(distance: float = 0.3):
             metric=R.AUTOFOCUS_METRIC,
         )
         print(f"Autofocus done: best focus {best_z:.4f} mm (started at {current_z:.4f} mm)")
+        sleep(4)
+
     finally:
         camera.ROI = R.FULL_ROI
         camera.stop_stream()
@@ -116,7 +120,11 @@ def test_autofocus(distance: float = 0.3):
 
 # Only runs when this file is executed directly. Comment out the tests you don't want.
 if __name__ == "__main__":
-    test_camera()
-    test_zaber_positions()
+    # input("Press enter to test camera")
+    # test_camera()
+    # input("Press enter to print zaber positions")
+    # test_zaber_positions()
+    # print("Press enter to test zaber movement")
     # test_zaber_movement()
-    # test_autofocus()
+    input("Press enter to start autofocus test")
+    test_autofocus()

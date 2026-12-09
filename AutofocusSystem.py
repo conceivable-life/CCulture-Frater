@@ -20,6 +20,11 @@ import cv2
 import numpy as np
 from scipy.optimize import curve_fit
 
+
+import matplotlib
+matplotlib.use("Agg")       # no window needed, works from any thread
+import matplotlib.pyplot as plt
+
 from Utils import Sweep
 
 
@@ -140,11 +145,11 @@ class AutofocusSystem:
             "sweep": sweep,
             "metric": metric,
         }
-
+        t0 = perf_counter()
         if plot and len(scores):
             path = plot_path or PLOT_DIR / f"autofocus_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
             self.last_result["plot_path"] = self.plot(self.last_result, path, show_plot)
-
+        print(f"Time to save plot: {perf_counter() - t0}s")
         # Move to the best focus position
         print(f"Autofocus: moving to best focus {focus_position:.4f} mm")
         self._z_motor.move_absolute(focus_position, velocity=self.travel_velocity,
@@ -170,10 +175,6 @@ class AutofocusSystem:
         Plots the focus score of every frame against its Z position, the Gaussian fit
         and the best focus, and saves it to path.
         """
-        import matplotlib
-        if not show:
-            matplotlib.use("Agg")       # no window needed, works from any thread
-        import matplotlib.pyplot as plt
 
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
