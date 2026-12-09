@@ -33,6 +33,8 @@ CONFIG_PATH = Path(__file__).with_name("config.json")   # copied into each run's
 SPECIFIED_WELLS = list(range(1, 13))                    # wells with a specimen; the external agent's list goes here
 OPTIMIZED_ORDER = [6, 10, 12, 9, 5, 2, 1, 4, 8, 11, 7, 3]   # order the wells are visited in (shortest path)
 SETTLE_TIME = 0.75                                      # s to wait after a move or ROI change before grabbing a frame
+FULL_CAPACITY_WELLS = 12                                # wells in a full dish; the times are also projected to this
+                                                        # many wells, adding the average well time per missing well
 
 # Motion
 XY_VELOCITY = 80                # mm/s, X and Y, whole routine
@@ -839,6 +841,26 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
 
             print(f"Routine finished in {times['routine_s']:.2f} s ({times['total_s']:.2f} s including saving "
                   f"and filtering), results in {run_dir}")
+
+            # Projection to a full dish: each well missing from this run (e.g. out of travel) is
+            # counted at the average time of the wells that were swept
+            missing = FULL_CAPACITY_WELLS - len(order)
+            per_well = [log["wells"][str(well)]["step2_plus_step3_s"] for well in log["run"]["swept"]
+                        if "step2_plus_step3_s" in log["wells"][str(well)]]
+            per_well_filter = [log["wells"][str(well)]["filter"]["total_s"] for well in sweeps]
+            if per_well:
+                average = float(np.mean(per_well))
+                average_filter = float(np.mean(per_well_filter)) if per_well_filter else 0.0
+                times["average_per_well_s"] = round(average, 4)
+                times["average_filter_per_well_s"] = round(average_filter, 4)
+                times["wells_missing_to_full"] = missing
+                times[f"routine_projected_{FULL_CAPACITY_WELLS}_wells_s"] = round(
+                    times["routine_s"] + missing * average, 2)
+                times[f"total_projected_{FULL_CAPACITY_WELLS}_wells_s"] = round(
+                    times["total_s"] + missing * (average + average_filter), 2)
+                print(f"Projected to {FULL_CAPACITY_WELLS} wells ({missing} missing x {average:.2f} s per well): "
+                      f"{times[f'routine_projected_{FULL_CAPACITY_WELLS}_wells_s']:.2f} s "
+                      f"({times[f'total_projected_{FULL_CAPACITY_WELLS}_wells_s']:.2f} s including saving and filtering)")
         except Exception as e:
             _log_error(log, "saving, filtering and slices", e)
         finally:
@@ -1006,7 +1028,7 @@ def test_sweep_one_cycle(
 # Only runs when this file is executed directly, not when it's imported (e.g. by Culture_UI.py)
 if __name__ == "__main__":
     culture = C_Culture()
-    specified_wells = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    specified_wells = [1, 2, 3, 4, 5, 7, 8, 9, 11, 12]
     input("Press enter to begin")
     test_sweep_two_cycles(
         culture,

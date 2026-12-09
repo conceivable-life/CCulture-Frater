@@ -756,12 +756,15 @@ class CameraAlvium():
             offset_x = self.__camera.get_feature_by_name('OffsetX')
             offset_y = self.__camera.get_feature_by_name('OffsetY')
 
+            # Reset the offsets BEFORE reading the size limits: the camera's max width/height
+            # is the sensor size minus the current offset, so reading them first would cap a
+            # "full" ROI at e.g. 3552 x 2848 after a small ROI at offset (960, 1664)
+            offset_x.set(0)
+            offset_y.set(0)
             max_w, max_h = width.get_range()[1], height.get_range()[1]
             w = align(min(value[0], max_w), width)
             h = align(min(value[1], max_h), height)
 
-            offset_x.set(0)
-            offset_y.set(0)  # reset offsets before resizing
             width.set(w)
             height.set(h)
 
