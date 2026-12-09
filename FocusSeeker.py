@@ -24,6 +24,7 @@ import shutil
 
 import cv2
 import numpy as np
+import matplotlib.pyplot as plt
 
 
 ROOT_DIR = Path(r"C:\Users\rober\Downloads\Embryos")
@@ -228,7 +229,6 @@ def plot_focus_curves(root_dir: Path = ROOT_DIR, save_path: Path | None = None, 
     The figure is saved as focus_curves.png in root_dir (or save_path) and shown.
     Returns the path of the saved figure.
     """
-    import matplotlib.pyplot as plt   # only needed here, so the rest works without it
 
     well_dirs = sorted(
         (d for d in root_dir.iterdir() if d.is_dir() and d.name.startswith("Well_")),
@@ -408,7 +408,6 @@ def get_moving_focus_frames(root_dir: Path = ROOT_DIR, slope_fraction: float = S
         print(f"  copied to {result['out_dir']}")
 
     if plot and results:
-        import matplotlib.pyplot as plt   # only needed here
 
         fig, axes = plt.subplots(len(results), 1, figsize=(12, 3.2 * len(results)), squeeze=False)
         for ax, (name, r) in zip(axes[:, 0], results.items()):

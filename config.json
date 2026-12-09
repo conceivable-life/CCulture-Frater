@@ -1,10 +1,10 @@
 {
     "camera": {
-        "cam_id": "DEV_000A471C1C32",
+        "cam_id": "DEV_000A4739B29A",
         "timeout": 10000,
         "binning": 1,
         "roi": [4512, 4512, 0, 0],
-        "exposure_time": 3200,
+        "exposure_time": 7500,
         "gain": 0
     },
     "zaber_x": {
@@ -28,7 +28,7 @@
         "host": "zaber-145389.local"
     },
 
-    "well_origin_x": 49.32,
-    "well_origin_y": 18.72,
+    "well_origin_x": 44.77,
+    "well_origin_y": 11.72,
     "spacing": 7.575
 }

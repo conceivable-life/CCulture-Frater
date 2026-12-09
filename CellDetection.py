@@ -19,6 +19,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from time import perf_counter
 
 
 SCALE = 0.25                    # detection runs on a 1/4 size image (4512 -> 1128 px)
@@ -26,7 +27,7 @@ CELL_DIAMETER = 320             # approximate cell diameter in full-resolution p
 DEBRIS_WIDTH = 11               # dark things thinner than this (px, at 1/4 scale) are erased
 DARK_FRACTION = 0.25            # darker than this fraction of the bright level = well wall
 CONTRAST_CAP_PERCENTILE = 99.0  # contrast above this percentile is capped
-CONFIDENCE_THRESH = 3.0         # peak / median contrast below this = "no cell found"
+CONFIDENCE_THRESH = 2.0         # peak / median contrast below this = "no cell found"
 
 TEST_FOLDER = Path(__file__).with_name("RAW initial z")
 DISPLAY_SIZE = 775              # size of the cv2 window in test_detection
@@ -194,7 +195,6 @@ def test_detection(path: Path = TEST_FOLDER, save_dir: str = None):
     Green box = found, red = below the confidence threshold. Blue square = 450x450 ROI.
     If save_dir is given, the annotated images are saved there instead of shown.
     """
-    from time import perf_counter
 
     def natural_key(p: Path):
         return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.name)]

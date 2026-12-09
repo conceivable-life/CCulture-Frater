@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 from threading import Thread, Event, Lock
 from time import sleep, perf_counter
+from matplotlib.figure import Figure
 from pathlib import Path
 import csv
 import json
@@ -26,7 +27,7 @@ import numpy as np
 # =====================================================================================
 
 # Paths
-SAVE_DIR = Path(r"C:\Users\rober\Pictures\Culture")     # every run makes a Run_<date>_<time> folder here
+SAVE_DIR = Path(r"C:\Users\Diana\OneDrive - Conceivable Life Sciences Inc\Imágenes\Culture")     # every run makes a Run_<date>_<time> folder here
 CONFIG_PATH = Path(__file__).with_name("config.json")   # copied into each run's Log folder
 
 # Wells (numbered 1 to 12, as on the dish)
@@ -35,6 +36,7 @@ OPTIMIZED_ORDER = [6, 10, 12, 9, 5, 2, 1, 4, 8, 11, 7, 3]   # order the wells ar
 SETTLE_TIME = 0.75                                      # s to wait after a move or ROI change before grabbing a frame
 FULL_CAPACITY_WELLS = 12                                # wells in a full dish; the times are also projected to this
                                                         # many wells, adding the average well time per missing well
+SETTLE_TIME_ROI = 1.2
 
 # Motion
 XY_VELOCITY = 80                # mm/s, X and Y, whole routine
@@ -43,12 +45,12 @@ Z_TRAVEL_VELOCITY = 50          # mm/s, every Z move that isn't a sweep
 Z_TRAVEL_ACCELERATION = 500     # mm/s^2, every Z move that isn't a sweep
 
 # Step 1: autofocus
-FOCUS_POSITION = 12.06                          # mm, default focus; used as the base if no specimen is found
+FOCUS_POSITION = 12.66                          # mm, default focus; used as the base if no specimen is found
 SEARCH_OFFSETS = [0, 0.15, -0.15, 0.30, -0.30]  # mm, Z offsets tried in this order until the specimen is found:
                                                 # from FOCUS_POSITION in step 1, from the base focus in step 2
 AUTOFOCUS_DISTANCE = 0.30                       # mm, the sweep goes from found Z + this to found Z - this
-AUTOFOCUS_VELOCITY = 1.0                        # mm/s
-AUTOFOCUS_ACCELERATION = 2.0                    # mm/s^2
+AUTOFOCUS_VELOCITY = 0.15                        # mm/s
+AUTOFOCUS_ACCELERATION = 1.0                    # mm/s^2
 AUTOFOCUS_METRIC = "laplacian"                  # focus score: "laplacian" (variance) or "tenengrad"
 
 # Steps 1 and 2: specimen detection (CellDetection.py: strongest cell-sized patch of contrast)
@@ -229,7 +231,7 @@ def _find_specimen(camera, image_dir: Path = None, label: str = "") -> tuple[flo
     there in the background as <label>_frame.jpg and <label>_steps.jpg.
     """
     frame = camera.get_frame()
-    if frame is None or frame.shape[:2] != (SENSOR_HEIGHT, SENSOR_WIDTH):
+    if frame is None: # or frame.shape[:2] != (SENSOR_HEIGHT, SENSOR_WIDTH):
         shape = None if frame is None else list(frame.shape[:2])
         print(f"No full-sensor frame received from the camera (got {shape})")
         return 0.0, None, {"confidence": 0.0, "passed": False, "error": f"no full-sensor frame (got {shape})"}
@@ -291,7 +293,6 @@ def _evenly_spaced_in_z(z_values: np.ndarray, amount: int) -> list[int]:
 def _plot_focus(well_dir: Path, z: np.ndarray, scores: np.ndarray, smoothed: np.ndarray,
                 start: int, end: int, slices: list[int]) -> None:
     """Saves Well_x/focus_curve.png: focus score against Z, the kept range and the slices."""
-    from matplotlib.figure import Figure     # no window, safe from any thread
 
     fig = Figure(figsize=(9, 4.5))
     ax = fig.subplots()
@@ -623,6 +624,7 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
                 print(f"Well {order[0]}, Z {z_try:.3f} mm: detection confidence {confidence:.2f}")
                 if confidence >= DETECTION_CONFIDENCE:
                     found_z, found_roi = z_try, roi
+                    print("SPECIMEN FOUND")
                     break
 
             if found_z is None:
@@ -642,6 +644,7 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
                 )
                 af["autofocus_s"] = _since(t_sweep)
                 camera.ROI = FULL_ROI
+                sleep(SETTLE_TIME_ROI)
                 af["roi_and_settle_s"] = round(t_sweep - t, 4)
 
                 # Fit details and every scored frame
@@ -1032,4 +1035,5 @@ if __name__ == "__main__":
     input("Press enter to begin")
     test_sweep_two_cycles(
         culture,
+        specified_wells
         )
