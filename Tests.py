@@ -92,7 +92,7 @@ def test_autofocus(distance: float = 0.3):
         camera.ROI = R.FULL_ROI
         sleep(R.SETTLE_TIME)
 
-        confidence, roi = R._find_specimen(camera)
+        confidence, roi, _ = R._find_specimen(camera)
         if confidence < R.DETECTION_CONFIDENCE:
             print(f"Specimen not found (confidence {confidence:.2f})")
             return

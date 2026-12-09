@@ -312,7 +312,7 @@ def find_moving_focus_range(scores: np.ndarray, slope_fraction: float = SLOPE_FR
     count = len(scores)
     if count < 5:
         return {"start": 0, "end": count - 1, "peak": int(np.argmax(scores)),
-                "smoothed": scores.astype(float), "slope": np.zeros(count), "sigma": 0.0, "hold": 0}
+                "smoothed": scores.astype(float), "slope": np.zeros(count), "sigma": 0.0, "hold": 0, "fwhm": 0}
 
     # Width of the bell: full width at half maximum of a lightly smoothed curve
     light = _smooth(scores, 2)
@@ -356,7 +356,7 @@ def find_moving_focus_range(scores: np.ndarray, slope_fraction: float = SLOPE_FR
                 break
             end += 1
 
-    return {"start": start, "end": end, "peak": peak, "smoothed": smoothed,
+    return {"start": start, "end": end, "peak": peak, "smoothed": smoothed, "fwhm": fwhm,
             "slope": slope, "sigma": sigma, "hold": hold}
 
 def _save_moving_focus(well_dir: Path, paths: list[Path], laplacians: np.ndarray,

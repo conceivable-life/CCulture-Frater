@@ -160,6 +160,32 @@ def detect_cell(image: np.ndarray, steps: dict = None):
 
     return box, center, confidence
 
+def draw_detection(image: np.ndarray, box, center, confidence: float, label: str = "",
+                   threshold: float = CONFIDENCE_THRESH, roi_size: int = 450, size: int = None) -> np.ndarray:
+    """
+    The frame with the detection drawn on it (BGR): green box = found, red = below threshold,
+    blue square = the roi_size ROI. size = output width/height in px (None = full resolution).
+    """
+    found = confidence >= threshold
+    color = (0, 255, 0) if found else (0, 0, 255)
+    annotated = image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    factor = 1.0
+    if size is not None:
+        factor = size / annotated.shape[1]
+        annotated = cv2.resize(annotated, (size, int(round(annotated.shape[0] * factor))),
+                               interpolation=cv2.INTER_AREA)
+    else:
+        annotated = annotated.copy()
+    s = lambda v: int(round(v * factor))
+    line = max(1, s(12))
+    x, y, w, h = box
+    cv2.rectangle(annotated, (s(x), s(y)), (s(x + w), s(y + h)), color, line)
+    cx, cy = center
+    r = roi_size // 2
+    cv2.rectangle(annotated, (s(cx - r), s(cy - r)), (s(cx + r), s(cy + r)), (255, 0, 0), max(1, s(8)))
+    cv2.putText(annotated, f"{label}  conf {confidence:.2f}{'' if found else '  NOT FOUND'}",
+                (s(60), s(160)), cv2.FONT_HERSHEY_SIMPLEX, 5 * factor, color, line)
+    return annotated
 
 def test_detection(path: Path = TEST_FOLDER, save_dir: str = None):
     """
@@ -190,27 +216,17 @@ def test_detection(path: Path = TEST_FOLDER, save_dir: str = None):
         print(f"{p.name}: box {box}, center {center}, confidence {confidence:.2f}, "
               f"{elapsed:.0f} ms{'' if found else '  -> NOT FOUND'}")
 
-        annotated = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-        color = (0, 255, 0) if found else (0, 0, 255)
-        x, y, w, h = box
-        cv2.rectangle(annotated, (x, y), (x + w, y + h), color, 12)
-        cx, cy = center
-        cv2.rectangle(annotated, (cx - 225, cy - 225), (cx + 225, cy + 225), (255, 0, 0), 8)
-        cv2.putText(annotated, f"{p.stem}  conf {confidence:.2f}", (60, 160),
-                    cv2.FONT_HERSHEY_SIMPLEX, 5, color, 12)
-
         if save_dir is not None:
-            preview = cv2.resize(annotated, (1500, 1500), interpolation=cv2.INTER_AREA)
+            preview = draw_detection(image, box, center, confidence, p.stem, size=1500)
             cv2.imwrite(str(Path(save_dir) / f"{p.stem}_detection.jpg"), preview)
             continue
-        cv2.imshow("Cell detection", cv2.resize(annotated, (DISPLAY_SIZE, DISPLAY_SIZE),
-                                                interpolation=cv2.INTER_AREA))
+        cv2.imshow("Cell detection", draw_detection(image, box, center, confidence, p.stem, size=DISPLAY_SIZE))
         if cv2.waitKey(0) & 0xFF in (27, ord("q")):
             break
     cv2.destroyAllWindows()
 
 
-# Visualization helpers (only used by show_detection_steps)
+# Visualization helpers (only used by detection_steps_grid)
 def _to_view(image: np.ndarray, signed: bool = False) -> np.ndarray:
     """
     Stretches a float image to 0-255 for display. signed=True: 0 is mid gray, negative
@@ -244,17 +260,87 @@ def _panel(image: np.ndarray, title: str, size: int) -> np.ndarray:
     return np.vstack([bar, tile])
 
 
-def show_detection_steps(path: Path = TEST_FOLDER, save_dir: str = None,
-                         roi_size: int = 450, tile_size: int = 320):
+def detection_steps_grid(image: np.ndarray, steps: dict, box, center, confidence: float,
+                         label: str = "", threshold: float = CONFIDENCE_THRESH,
+                         roi_size: int = 450, tile_size: int = 320) -> np.ndarray:
     """
-    Runs detect_cell on every image of the folder (one image at a time) and shows a
-    3 x 4 grid with what every step does:
+    3 x 4 grid (BGR) with what every detection step did. steps = the dict detect_cell filled.
 
        1 Shrunk original      2 Thin debris erased    3 Background (lighting)   4 Flat-field
        5 High-pass            6 Contrast capped       7 Local contrast          8 Ignored areas
        9 Masked + peak       10 Region + box         11 ROI center (zoom)      12 Final ROI (zoom)
+    """
+    if image.ndim == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    found = confidence >= threshold
+    color = (0, 255, 0) if found else (0, 0, 255)
 
-    Any key = next image, Esc or q = quit.
+    original = _to_view(steps["original"])
+    peak_x, peak_y = steps["peak"]
+    radius = steps["radius"]
+
+    # 2. Debris erased: what the closing removed is tinted red on the original
+    erased = (steps["debris_removed"] - steps["original"]) > 8
+    debris = _tint(_to_view(steps["debris_removed"]), erased, (0, 0, 255))
+
+    # 8. Ignored areas tinted red
+    ignored = _tint(original, steps["mask"] > 0, (0, 0, 200))
+
+    # 9. Masked energy with the peak
+    masked = _heatmap(steps["energy_masked"])
+    cv2.drawMarker(masked, (peak_x, peak_y), (0, 255, 0), cv2.MARKER_CROSS, 40, 3)
+
+    # 10. Region above half the peak (green) + its box
+    region = _tint(original, steps["region"], (0, 180, 0))
+    x, y, w, h = steps["small_box"]
+    cv2.rectangle(region, (x, y), (x + w, y + h), color, 3)
+
+    # 11. Part of the region near the peak (yellow), the 1.5-radius circle, peak and center
+    centered = _tint(original, steps["near_region"], (0, 220, 220))
+    cv2.circle(centered, (peak_x, peak_y), int(1.5 * radius), (255, 255, 0), 2)
+    cv2.drawMarker(centered, (peak_x, peak_y), (0, 0, 255), cv2.MARKER_CROSS, 12, 1)
+    scx, scy = (int(round(v)) for v in steps["small_center"])
+    cv2.drawMarker(centered, (scx, scy), (255, 0, 0), cv2.MARKER_TILTED_CROSS, 12, 2)
+    half = int(roi_size * SCALE / 2)
+    cv2.rectangle(centered, (scx - half, scy - half), (scx + half, scy + half), (255, 0, 0), 2)
+    # zoom in around the peak so the markers are visible
+    crop = int(3 * radius)
+    h_small, w_small = steps["original"].shape
+    x0s = int(np.clip(peak_x - crop, 0, w_small - 2 * crop))
+    y0s = int(np.clip(peak_y - crop, 0, h_small - 2 * crop))
+    centered = centered[y0s:y0s + 2 * crop, x0s:x0s + 2 * crop]
+
+    # 12. Zoom on the full-resolution image with the final ROI
+    cx, cy = center
+    view = 2 * roi_size
+    x0 = int(np.clip(cx - view // 2, 0, image.shape[1] - view))
+    y0 = int(np.clip(cy - view // 2, 0, image.shape[0] - view))
+    zoom = cv2.cvtColor(image[y0:y0 + view, x0:x0 + view], cv2.COLOR_GRAY2BGR)
+    r = roi_size // 2
+    cv2.rectangle(zoom, (cx - r - x0, cy - r - y0), (cx + r - x0, cy + r - y0), (255, 0, 0), 4)
+
+    panels = [
+        _panel(original, f"1 {label} (1/4, gray)", tile_size),
+        _panel(debris, "2 Thin debris erased (red)", tile_size),
+        _panel(_to_view(steps["background"]), "3 Background (lighting)", tile_size),
+        _panel(_to_view(steps["flat_field"]), "4 Flat-field (2 / 3)", tile_size),
+        _panel(_to_view(steps["high_pass"], signed=True), "5 High-pass (gray = 0)", tile_size),
+        _panel(_to_view(steps["capped"], signed=True), "6 Contrast capped", tile_size),
+        _panel(_heatmap(steps["energy"]), "7 Local contrast (energy)", tile_size),
+        _panel(ignored, "8 Ignored areas (red)", tile_size),
+        _panel(masked, f"9 Masked + peak  conf {confidence:.1f}", tile_size),
+        _panel(region, "10 Region >= half peak + box", tile_size),
+        _panel(centered, "11 ROI center (+ peak, x mid)", tile_size),
+        _panel(zoom, f"12 Final {roi_size}x{roi_size} ROI (zoom)", tile_size),
+    ]
+    return np.vstack([np.hstack(panels[i:i + 4]) for i in range(0, 12, 4)])
+
+
+def show_detection_steps(path: Path = TEST_FOLDER, save_dir: str = None,
+                         roi_size: int = 450, tile_size: int = 320):
+    """
+    Runs detect_cell on every image of the folder (one image at a time) and shows the
+    detection_steps_grid of each. Any key = next image, Esc or q = quit.
     If save_dir is given, the grids are saved there as JPGs instead of shown.
     """
     def natural_key(p: Path):
@@ -273,68 +359,9 @@ def show_detection_steps(path: Path = TEST_FOLDER, save_dir: str = None,
         steps = {}
         box, center, confidence = detect_cell(image, steps)
         found = confidence >= CONFIDENCE_THRESH
-        color = (0, 255, 0) if found else (0, 0, 255)
         print(f"{p.name}: center {center}, confidence {confidence:.2f}{'' if found else '  -> NOT FOUND'}")
-
-        original = _to_view(steps["original"])
-        peak_x, peak_y = steps["peak"]
-        radius = steps["radius"]
-
-        # 2. Debris erased: what the closing removed is tinted red on the original
-        erased = (steps["debris_removed"] - steps["original"]) > 8
-        debris = _tint(_to_view(steps["debris_removed"]), erased, (0, 0, 255))
-
-        # 8. Ignored areas tinted red
-        ignored = _tint(original, steps["mask"] > 0, (0, 0, 200))
-
-        # 9. Masked energy with the peak
-        masked = _heatmap(steps["energy_masked"])
-        cv2.drawMarker(masked, (peak_x, peak_y), (0, 255, 0), cv2.MARKER_CROSS, 40, 3)
-
-        # 10. Region above half the peak (green) + its box
-        region = _tint(original, steps["region"], (0, 180, 0))
-        x, y, w, h = steps["small_box"]
-        cv2.rectangle(region, (x, y), (x + w, y + h), color, 3)
-
-        # 11. Part of the region near the peak (yellow), the 1.5-radius circle, peak and center
-        centered = _tint(original, steps["near_region"], (0, 220, 220))
-        cv2.circle(centered, (peak_x, peak_y), int(1.5 * radius), (255, 255, 0), 2)
-        cv2.drawMarker(centered, (peak_x, peak_y), (0, 0, 255), cv2.MARKER_CROSS, 12, 1)
-        scx, scy = (int(round(v)) for v in steps["small_center"])
-        cv2.drawMarker(centered, (scx, scy), (255, 0, 0), cv2.MARKER_TILTED_CROSS, 12, 2)
-        half = int(roi_size * SCALE / 2)
-        cv2.rectangle(centered, (scx - half, scy - half), (scx + half, scy + half), (255, 0, 0), 2)
-        # zoom in around the peak so the markers are visible
-        crop = int(3 * radius)
-        h_small, w_small = steps["original"].shape
-        x0s = int(np.clip(peak_x - crop, 0, w_small - 2 * crop))
-        y0s = int(np.clip(peak_y - crop, 0, h_small - 2 * crop))
-        centered = centered[y0s:y0s + 2 * crop, x0s:x0s + 2 * crop]
-
-        # 12. Zoom on the full-resolution image with the final ROI
-        cx, cy = center
-        view = 2 * roi_size
-        x0 = int(np.clip(cx - view // 2, 0, image.shape[1] - view))
-        y0 = int(np.clip(cy - view // 2, 0, image.shape[0] - view))
-        zoom = cv2.cvtColor(image[y0:y0 + view, x0:x0 + view], cv2.COLOR_GRAY2BGR)
-        r = roi_size // 2
-        cv2.rectangle(zoom, (cx - r - x0, cy - r - y0), (cx + r - x0, cy + r - y0), (255, 0, 0), 4)
-
-        panels = [
-            _panel(original, f"1 {p.stem} (1/4, gray)", tile_size),
-            _panel(debris, "2 Thin debris erased (red)", tile_size),
-            _panel(_to_view(steps["background"]), "3 Background (lighting)", tile_size),
-            _panel(_to_view(steps["flat_field"]), "4 Flat-field (2 / 3)", tile_size),
-            _panel(_to_view(steps["high_pass"], signed=True), "5 High-pass (gray = 0)", tile_size),
-            _panel(_to_view(steps["capped"], signed=True), "6 Contrast capped", tile_size),
-            _panel(_heatmap(steps["energy"]), "7 Local contrast (energy)", tile_size),
-            _panel(ignored, "8 Ignored areas (red)", tile_size),
-            _panel(masked, f"9 Masked + peak  conf {confidence:.1f}", tile_size),
-            _panel(region, "10 Region >= half peak + box", tile_size),
-            _panel(centered, "11 ROI center (+ peak, x mid)", tile_size),
-            _panel(zoom, f"12 Final {roi_size}x{roi_size} ROI (zoom)", tile_size),
-        ]
-        grid = np.vstack([np.hstack(panels[i:i + 4]) for i in range(0, 12, 4)])
+        grid = detection_steps_grid(image, steps, box, center, confidence, p.stem,
+                                    roi_size=roi_size, tile_size=tile_size)
 
         if save_dir is not None:
             cv2.imwrite(str(Path(save_dir) / f"{p.stem}_steps.jpg"), grid)
