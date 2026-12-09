@@ -4,6 +4,8 @@ from CellDetection import detect_cell, draw_detection, detection_steps_grid
 import CellDetection
 from FocusSeeker import find_moving_focus_range, laplacian_variance, tenengrad
 from Utils import Sweep
+from AlviumCamera import bit_depth
+from vmbpy import PixelFormat
 
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
@@ -57,12 +59,18 @@ AUTOFOCUS_METRIC = "laplacian"                  # focus score: "laplacian" (vari
 DETECTION_CONFIDENCE = 5.5      # detection confidence below this = no specimen, the well is skipped;
                                 # cell size and debris filter are set at the top of CellDetection.py
 ROI_SIZE = 450                  # px, square camera ROI centered on the detected specimen
+DETECTION_PIXEL_FORMAT = PixelFormat.Mono8  # format of every frame outside the sweeps (detection, autofocus)
+FULL_ROI_DIR_NAME = "Full ROI"  # Run_x/Full ROI/Well_x.png: one full-sensor 8-bit image per specified well,
+                                # found or not (the try that found the specimen, else the best try)
 
 # Step 3: focal plane slicing
 SWEEP_DISTANCE = 0.15           # mm, each sweep goes between base focus + this and base focus - this
 SWEEP_VELOCITY = 0.35           # mm/s
 SWEEP_ACCELERATION = 5.0        # mm/s^2
 SAVE_WORKERS = 4                # threads saving frames in the background while the routine moves on
+SWEEP_PIXEL_FORMAT = PixelFormat.Mono12     # format of the sweep frames only; more than 8 bits = 16-bit PNG
+SCALE_TO_16_BIT = True          # True: 12-bit values saved x16 (0-65520) so viewers show them right, >> 4 gives
+                                # the raw value back; False: raw 0-4095 (looks almost black in viewers)
 
 # Step 4: filtering the out-of-focus frames
 FOCUS_BLUR_KERNEL = 3           # blur before scoring so camera noise isn't taken as detail (odd number, 0 = off)
@@ -133,8 +141,23 @@ def _capture_frames(camera, stop_event: Event, fps: float, save_dir: Path, recor
     _save_frames_in_background(jobs, save_dir)
 
 def _write_frame(path: Path, frame) -> None:
-    if not cv2.imwrite(str(path), frame):
-        raise IOError(f"cv2.imwrite failed for {path}")
+    """
+    Saves a frame; 8-bit frames as 8-bit PNG, 10-16 bit frames (uint16) as 16-bit PNG.
+    imencode + tofile instead of imwrite: imwrite fails on paths with accents (e.g. Imágenes).
+    """
+    if frame.dtype == np.uint16 and SCALE_TO_16_BIT:
+        frame = frame << (16 - bit_depth(SWEEP_PIXEL_FORMAT))
+    ok, data = cv2.imencode(path.suffix, frame)
+    if not ok:
+        raise IOError(f"cv2.imencode failed for {path}")
+    data.tofile(str(path))
+
+def _read_gray(path: Path) -> np.ndarray:
+    """Reads an image at its own bit depth (8 or 16), as one channel. Works on paths with accents."""
+    image = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    if image is None:
+        raise IOError(f"Can't read {path}")
+    return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
 
 def _save_frames_in_background(jobs: list, save_dir: Path) -> None:
     """Queues every (path, frame) to be saved and returns right away. Prints when all are on disk."""
@@ -217,18 +240,27 @@ def _valid_roi(box) -> list[int]:
 def _save_detection_images(frame, steps, box, center, confidence, label, image_dir: Path) -> None:
     """Saves the frame with the detection drawn and the grid of detection steps (runs in the save pool)."""
     image_dir.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(image_dir / f"{label}_frame.jpg"),
-                draw_detection(frame, box, center, confidence, label, DETECTION_CONFIDENCE, ROI_SIZE,
-                               size=DETECTION_IMAGE_SIZE))
-    cv2.imwrite(str(image_dir / f"{label}_steps.jpg"),
-                detection_steps_grid(frame, steps, box, center, confidence, label, DETECTION_CONFIDENCE, ROI_SIZE))
+    _write_frame(image_dir / f"{label}_frame.jpg",
+                 draw_detection(frame, box, center, confidence, label, DETECTION_CONFIDENCE, ROI_SIZE,
+                                size=DETECTION_IMAGE_SIZE))
+    _write_frame(image_dir / f"{label}_steps.jpg",
+                 detection_steps_grid(frame, steps, box, center, confidence, label, DETECTION_CONFIDENCE, ROI_SIZE))
 
-def _find_specimen(camera, image_dir: Path = None, label: str = "") -> tuple[float, list[int] | None, dict]:
+def _save_in_background(path: Path, frame) -> None:
+    """Queues one frame to be saved by the saver threads (waited for by wait_for_saves)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    future = _save_pool.submit(_write_frame, path, frame)
+    with _pending_lock:
+        _pending_saves.append(future)
+
+def _find_specimen(camera, image_dir: Path = None, label: str = "",
+                   return_frame: bool = False) -> tuple[float, list[int] | None, dict]:
     """
     Grabs a full-sensor frame and finds the specimen with CellDetection.detect_cell.
     Returns (confidence, camera ROI of ROI_SIZE x ROI_SIZE centered on it, details for the log).
     Confidence 0 = no usable frame. If image_dir is given, the detection images are saved
     there in the background as <label>_frame.jpg and <label>_steps.jpg.
+    return_frame: the grabbed frame is also given in details["frame"] (take it out before logging).
     """
     frame = camera.get_frame()
     if frame is None: # or frame.shape[:2] != (SENSOR_HEIGHT, SENSOR_WIDTH):
@@ -246,6 +278,8 @@ def _find_specimen(camera, image_dir: Path = None, label: str = "") -> tuple[flo
     details = {"confidence": round(confidence, 3), "threshold": DETECTION_CONFIDENCE,
                "passed": confidence >= DETECTION_CONFIDENCE, "peak_px": peak, "center_px": list(center),
                "box_px": list(box), "roi": roi, "detect_ms": round(detect_ms, 1)}
+    if return_frame:
+        details["frame"] = frame
     if image_dir is not None:
         # Drawing the grid takes ~0.2 s, so it's done by the saver threads; frame copied, the camera reuses it
         future = _save_pool.submit(_save_detection_images, frame.copy(), steps, box, center, confidence,
@@ -264,7 +298,7 @@ def _focus_scores(paths: list[Path]) -> np.ndarray:
     """Focus score of every image: Laplacian variance and Tenengrad, each scaled 0-1, weighted."""
     laplacians, tenengrads = [], []
     for path in paths:
-        gray = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        gray = _read_gray(path)         # 16-bit frames are scored at their full depth
         if FOCUS_BLUR_KERNEL:
             gray = cv2.GaussianBlur(gray, (FOCUS_BLUR_KERNEL, FOCUS_BLUR_KERNEL), 0)
         gray = gray.astype(np.float64)
@@ -438,10 +472,15 @@ def _settings(module) -> dict:
 def _camera_state(camera) -> dict:
     """ROI, exposure and frame rate as the camera reports them."""
     state = {}
-    for name in ("ROI", "exposure_time", "framerate"):
+    for name in ("ROI", "exposure_time", "framerate", "pixel_format"):
         try:
             value = getattr(camera, name)
-            state[name] = list(value) if isinstance(value, (list, tuple)) else round(float(value), 3)
+            if isinstance(value, (list, tuple)):
+                state[name] = list(value)
+            elif isinstance(value, (int, float)):
+                state[name] = round(float(value), 3)
+            else:
+                state[name] = str(value)
         except Exception as e:
             state[name] = f"unreadable ({e})"
     return state
@@ -535,6 +574,7 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
     run_dir = SAVE_DIR / f"Run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     log_dir = run_dir / LOG_DIR_NAME
     detection_dir = log_dir / "Detection"
+    full_roi_dir = run_dir / FULL_ROI_DIR_NAME
     log_dir.mkdir(parents=True, exist_ok=True)
 
     # Everything printed from here on also goes to Log/console.log
@@ -584,10 +624,12 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
         x_motor.set_acceleration(XY_ACCELERATION)
         y_motor.set_acceleration(XY_ACCELERATION)
 
-        # Camera streaming at full sensor
+        # Camera streaming at full sensor, 8 bits
         t = perf_counter()
         if not camera.is_streaming:
             camera.show_stream()
+        if camera.pixel_format != DETECTION_PIXEL_FORMAT:
+            camera.pixel_format = DETECTION_PIXEL_FORMAT
         camera.ROI = FULL_ROI
         times["camera_start_s"] = _since(t)
 
@@ -686,6 +728,7 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
             w = log["wells"].setdefault(str(well), {})
             s2 = w["step2"] = {"tries": []}
             t_well = perf_counter()
+            best_frame, best_confidence = None, -1.0     # full-sensor image kept for Full ROI/Well_x.png
             try:
                 t = perf_counter()
                 culture.move_xy_to(culture.dish.well[well - 1])
@@ -698,7 +741,11 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
                     z_motor.move_absolute(z_try, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
                     z_move_s = _since(t)
                     sleep(SETTLE_TIME)
-                    confidence, roi, details = _find_specimen(camera, detection_dir, f"Step2_Well{well}_Z{z_try:.3f}")
+                    confidence, roi, details = _find_specimen(camera, detection_dir, f"Step2_Well{well}_Z{z_try:.3f}",
+                                                              return_frame=True)
+                    frame = details.pop("frame", None)
+                    if frame is not None and confidence > best_confidence:
+                        best_frame, best_confidence = frame, confidence
                     details.update(step=2, well=well, z_mm=z_try, offset_mm=offset, z_move_s=z_move_s,
                                    settle_s=SETTLE_TIME, total_s=_since(t_try))
                     log["detections"].append(details)
@@ -721,6 +768,14 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
                 rois.pop(well, None)
                 log["run"]["skipped"][str(well)] = f"error in step 2: {e!r}"
                 w["result"] = "skipped: error in step 2"
+
+            # One full-sensor image per well, found or not: the try that found it (the best one), else the best try
+            if best_frame is not None:
+                _save_in_background(full_roi_dir / f"Well_{well}.png", best_frame)
+                s2["full_roi_image"] = f"{FULL_ROI_DIR_NAME}/Well_{well}.png (confidence {best_confidence:.3f})"
+            else:
+                s2["full_roi_image"] = "none: no frame was grabbed"
+                print(f"Well {well}: no full-sensor frame to save")
             s2["total_s"] = _since(t_well)
         times["step2_total_s"] = _since(t_step2)
 
@@ -749,6 +804,11 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
                 t = perf_counter()
                 camera.ROI = rois[well]
                 s3["roi_change_s"] = _since(t)
+                if camera.pixel_format != SWEEP_PIXEL_FORMAT:
+                    # Once, at the first well (after its ROI change, so it's never full sensor at 12 bits)
+                    t = perf_counter()
+                    camera.pixel_format = SWEEP_PIXEL_FORMAT
+                    s3["pixel_format_change_s"] = times["pixel_format_to_sweep_s"] = _since(t)
                 sleep(SETTLE_TIME)
                 s3["camera"] = _camera_state(camera)
                 # Z read while the motor is idle, before the sweep starts (never during it)
@@ -792,8 +852,15 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
                 w["result"] = "skipped: error in step 3"
             s3["total_s"] = _since(t_well)
             if "total_s" in w.get("step2", {}):
-                w["step2_plus_step3_s"] = round(w["step2"]["total_s"] + s3["total_s"], 4)
+                # Without the one-time pixel format change, so it isn't counted for every projected well
+                w["step2_plus_step3_s"] = round(w["step2"]["total_s"] + s3["total_s"]
+                                                - s3.get("pixel_format_change_s", 0), 4)
 
+        # Back to 8 bits after the sweeps
+        t = perf_counter()
+        if camera.pixel_format != DETECTION_PIXEL_FORMAT:
+            camera.pixel_format = DETECTION_PIXEL_FORMAT
+            times["pixel_format_back_s"] = _since(t)
         times["step3_total_s"] = _since(t_step3)
         times["first_to_last_move_s"] = _since(t_first_move)
 
@@ -809,6 +876,8 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
                 y_motor.set_max_speed(original_xy[1])
                 x_motor.set_acceleration(original_xy[2])
                 y_motor.set_acceleration(original_xy[3])
+            if camera.pixel_format != DETECTION_PIXEL_FORMAT:
+                camera.pixel_format = DETECTION_PIXEL_FORMAT
             camera.ROI = FULL_ROI
             camera.stop_stream()
         except Exception as e:

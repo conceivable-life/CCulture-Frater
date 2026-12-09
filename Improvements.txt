@@ -1,5 +1,4 @@
-- Autofocus on edge of well to get real height to look for embryo
-
 TODO:
-    - Have script to test standalone stuff
+    - Improved cell detection algorithm
     - Make test to change to Mono12 with lower velocity and speed for focus when it begins the second cycle
+    

@@ -1,5 +1,6 @@
 import numpy as np
 import cv2
+import re
 from threading import Event, Thread
 from time import sleep, time
 from queue import Queue
@@ -9,6 +10,19 @@ from pathlib import Path
 from vmbpy import VmbSystem, VmbCameraError, VmbFeatureError, VmbFrameError, FrameStatus
 from vmbpy import PixelFormat, Camera as VmbCamera, Frame as VmbFrame, Stream as VmbStream
 from vmbpy import COLOR_PIXEL_FORMATS, MONO_PIXEL_FORMATS, intersect_pixel_formats, FeatureTypes
+
+
+def bit_depth(pixel_format: PixelFormat) -> int:
+    """Bits per channel of a pixel format, from its name: Mono8 -> 8, Mono12 -> 12, Mono12p -> 12."""
+    numbers = re.findall(r"\d+", pixel_format.name)
+    return int(numbers[-1]) if numbers else 8
+
+def to_8bit(frame: np.ndarray, bits: int) -> np.ndarray:
+    """8-bit version of a frame, for display or video (a 12-bit frame is shifted 4 bits down)."""
+    if frame.dtype == np.uint8:
+        return frame
+    return (frame >> max(bits - 8, 0)).astype(np.uint8)
+
 
 class CameraAlvium():
 
@@ -80,10 +94,13 @@ class CameraAlvium():
         """
         Unified handler for asynchronous frame capture.
         Supports both display and recording simultaneously.
+        Frames are given in pixel_format (Mono8 by default, any format the camera's converts to):
+        mono formats as 2-D arrays (uint8 for 8 bits, uint16 holding the raw value for 10-16 bits),
+        colour formats as 3-D arrays.
         """
-        def __init__(self, pixel_format: PixelFormat = PixelFormat.Bgr8):
-            self.__pixel_format = pixel_format
-            
+        def __init__(self, pixel_format: PixelFormat = PixelFormat.Mono8):
+            self.pixel_format = pixel_format
+
             # Display queue for PyQt/UI consumption
             self.display_queue = Queue(5)
             
@@ -97,7 +114,17 @@ class CameraAlvium():
             
             # Latest frame reference for non-blocking access
             self._latest_frame = None
-            
+
+        @property
+        def pixel_format(self) -> PixelFormat:
+            """Format the frames are given in."""
+            return self.__pixel_format
+
+        @pixel_format.setter
+        def pixel_format(self, value: PixelFormat):
+            self.__pixel_format = value
+            self.bit_depth = bit_depth(value)
+
         def get_display_frame(self, blocking: bool = False, timeout: float = 1.0):
             """
             Get frame for display.
@@ -142,35 +169,47 @@ class CameraAlvium():
             self.recording_enabled = False
         
         def __call__(self, cam: VmbCamera, stream: VmbStream, frame: VmbFrame):
-            if frame.get_status() == FrameStatus.Complete:
-                if frame.get_pixel_format() == self.__pixel_format:
-                    converted = frame
-                else:
-                    converted = frame.convert_pixel_format(self.__pixel_format)
-                
-                opencv_image = converted.as_opencv_image()
-                
-                # Always update latest frame (for non-blocking access)
-                self._latest_frame = opencv_image
-                
-                # Feed display queue (drop old frames if full)
+            try:
+                if frame.get_status() == FrameStatus.Complete:
+                    self._handle(frame)
+            except Exception as e:
+                print(f"Frame handler error: {e!r}")
+            finally:
+                cam.queue_frame(frame)      # always give the buffer back, or the camera runs out of them
+
+        def _handle(self, frame: VmbFrame):
+            if frame.get_pixel_format() == self.__pixel_format:
+                converted = frame
+            else:
+                converted = frame.convert_pixel_format(self.__pixel_format)
+
+            # as_numpy_ndarray, not as_opencv_image: that one refuses Mono10 / Mono12 / Mono14
+            opencv_image = converted.as_numpy_ndarray()
+            if opencv_image.shape[2] == 1:
+                opencv_image = opencv_image[:, :, 0]    # mono: 2-D, as OpenCV expects
+            if converted is frame:
+                # Not converted = a view on the camera's buffer, which is reused for later frames
+                opencv_image = opencv_image.copy()
+
+            # Always update latest frame (for non-blocking access)
+            self._latest_frame = opencv_image
+            
+            # Feed display queue (drop old frames if full)
+            try:
+                self.display_queue.put_nowait(opencv_image)
+            except Exception:
+                # Queue full - drop oldest and add new
                 try:
+                    self.display_queue.get_nowait()
                     self.display_queue.put_nowait(opencv_image)
                 except Exception:
-                    # Queue full - drop oldest and add new
-                    try:
-                        self.display_queue.get_nowait()
-                        self.display_queue.put_nowait(opencv_image)
-                    except Exception:
-                        self.display_frames_dropped += 1
-                # Feed recording queue if enabled
-                if self.recording_enabled:
-                    try:
-                        self.recording_queue.put_nowait(opencv_image)
-                    except Exception:
-                        self.recording_frames_dropped += 1
-            
-            cam.queue_frame(frame)
+                    self.display_frames_dropped += 1
+            # Feed recording queue if enabled
+            if self.recording_enabled:
+                try:
+                    self.recording_queue.put_nowait(opencv_image)
+                except Exception:
+                    self.recording_frames_dropped += 1
     
     def __init__(self, 
                  cam_id: str, 
@@ -196,6 +235,7 @@ class CameraAlvium():
         
         # Unified frame handler
         self._frame_handler: 'CameraAlvium._FrameHandler' = None
+        self._output_format = PixelFormat.Mono8     # format frames are given in (see the pixel_format setter)
         self.__streaming = False
         self.__stop_streaming = Event()
         self.__stream_thread = None
@@ -207,6 +247,7 @@ class CameraAlvium():
         self.__rec_thread = None
         self.__vid_pth = ''
         self.__vid_fps = 15
+        self.__vid_color = True
         self.__vid_time = '00:00:00'
         self.__frames_dropped = 0
         self.__recording_error = None
@@ -789,7 +830,47 @@ class CameraAlvium():
         except VmbFeatureError as e:
             print(e)
             raise AttributeError("ROI feature not found")
-    
+
+    @property
+    def pixel_format(self) -> PixelFormat:
+        """Format the frames are given in (get_frame, display, recording)."""
+        return self._output_format
+
+    @pixel_format.setter
+    @execute_in_system
+    @feature_handler
+    def pixel_format(self, value: PixelFormat):
+        """
+        Sets the format of the frames, e.g. PixelFormat.Mono12. The camera is set to send that format
+        (or, if it doesn't have it, one that converts to it, e.g. Mono12p) and the frames are given in it.
+        The camera can't change it while acquiring, so the stream is stopped and restarted, and the
+        frame rate is set to the new maximum (12 bits = twice the data of 8).
+        """
+        formats = self.__camera.get_pixel_formats()
+        if value in formats:
+            sent = value
+        else:
+            convertible = [f for f in formats if value in f.get_convertible_formats()]
+            if not convertible:
+                raise ValueError(f"Camera {self._cam_id} can't give {value}; it has {[str(f) for f in formats]}")
+            sent = convertible[0]
+        self.__camera.set_pixel_format(sent)
+        self._output_format = value
+        if self._frame_handler is not None:
+            self._frame_handler.pixel_format = value
+            self._frame_handler._latest_frame = None    # so no frame of the old format is given out
+        try:
+            fps = self.__camera.get_feature_by_name("AcquisitionFrameRate")
+            fps.set(fps.get_range()[1])
+        except (AttributeError, VmbFeatureError):
+            pass
+        print(f"Pixel format: camera sends {sent}, frames given in {value}")
+
+    @property
+    def bit_depth(self) -> int:
+        """Bits per pixel of the frames given (8 for Mono8, 12 for Mono12)."""
+        return bit_depth(self._output_format)
+
     @execute_in_system
     def get_feature_value(self, name: str):
         """
@@ -825,21 +906,24 @@ class CameraAlvium():
             raise
     
     @execute_in_system
-    def get_direct_frame(self, pixel_format: PixelFormat = PixelFormat.Bgr8):
+    def get_direct_frame(self, pixel_format: PixelFormat = None):
         """
         Get a frame from the camera.
         Note: The camera doesnt allow to get frames while streaming.
-        :param pixel_format: The pixel format of the frame.
+        :param pixel_format: The pixel format of the frame. None = the one set with pixel_format (Mono8 by default).
         :type pixel_format: PixelFormat
-        :return: The frame.
-        :rtype: VmbFrame
+        :return: The frame (2-D for mono formats).
+        :rtype: np.ndarray
         """
+        if pixel_format is None:
+            pixel_format = self._output_format
         try:
             frame = self.__camera.get_frame(timeout_ms=self._timeout)
             if frame.get_pixel_format() != pixel_format:
                 frame = frame.convert_pixel_format(pixel_format)
             print(f"Frame received with pixel format: {frame.get_pixel_format()}")
-            return frame.as_opencv_image()
+            image = frame.as_numpy_ndarray()
+            return image[:, :, 0].copy() if image.shape[2] == 1 else image.copy()
         except VmbFrameError:
             raise AttributeError("Frame not found")
         except Exception as e:
@@ -871,19 +955,23 @@ class CameraAlvium():
         """Check if the camera is currently streaming."""
         return self.__streaming
     
-    def start_streaming(self, pixel_format: PixelFormat = PixelFormat.Bgr8) -> None:
+    def start_streaming(self, pixel_format: PixelFormat = None) -> None:
         """
         Start camera streaming in background thread.
         Use get_display_frame() or current_frame to retrieve frames.
         Designed for PyQt integration - call from QTimer to update display.
         Recording can be started/stopped independently while streaming.
+        pixel_format: format the frames are given in; None = the one set with pixel_format (Mono8 by default).
+        To make the camera itself send another format (e.g. 12 bits), use the pixel_format setter.
         """
         if self.__streaming:
             print(f'Camera {self._cam_id} is already streaming.')
             return
-        
+
         self.__stop_streaming.clear()
-        self._frame_handler = self._FrameHandler(pixel_format)
+        if pixel_format is not None:
+            self._output_format = pixel_format
+        self._frame_handler = self._FrameHandler(self._output_format)
         
         self.__stream_thread = Thread(target=self._stream_loop, daemon=True)
         self.__stream_thread.start()
@@ -1012,7 +1100,10 @@ class CameraAlvium():
             if frame is None:
                 sleep(0.1)  # Prevent CPU spin
                 continue
-            
+
+            # 12-bit frames shown as 8 bits (imshow would divide them by 256: almost black)
+            frame = to_8bit(frame, self.bit_depth)
+
             # Resize if needed
             h, w = frame.shape[:2]
             if w != width or h != height:
@@ -1125,6 +1216,7 @@ class CameraAlvium():
             
             self.__vid_pth = str(pth)
             self.__vid_fps = fps
+            self.__vid_color = color
             self.__frames_dropped = 0
             self.__recording_error = None
             self.__stop_record.clear()
@@ -1243,6 +1335,10 @@ class CameraAlvium():
                     frame = self._frame_handler.get_recording_frame(timeout=0.5)
                 
                 if frame is not None:
+                    # Video is 8-bit; a colour video needs 3 channels
+                    frame = to_8bit(frame, self.bit_depth)
+                    if frame.ndim == 2 and self.__vid_color:
+                        frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
                     try:
                         self.__video_recorder.write(frame)
                         num_frames += 1
