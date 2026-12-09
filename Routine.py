@@ -27,11 +27,11 @@ import numpy as np
 # =====================================================================================
 
 # Paths
-SAVE_DIR = Path(r"C:\Users\Diana\OneDrive - Conceivable Life Sciences Inc\Imágenes\Culture")     # every run makes a Run_<date>_<time> folder here
+SAVE_DIR = Path(r"C:\Users\Diana\Documents\Culture")     # every run makes a Run_<date>_<time> folder here
 CONFIG_PATH = Path(__file__).with_name("config.json")   # copied into each run's Log folder
 
 # Wells (numbered 1 to 12, as on the dish)
-SPECIFIED_WELLS = list(range(1, 13))                    # wells with a specimen; the external agent's list goes here
+SPECIFIED_WELLS = [1, 2, 3, 4, 5, 8, 9, 11, 12]                    # wells with a specimen; the external agent's list goes here
 OPTIMIZED_ORDER = [6, 10, 12, 9, 5, 2, 1, 4, 8, 11, 7, 3]   # order the wells are visited in (shortest path)
 SETTLE_TIME = 0.75                                      # s to wait after a move or ROI change before grabbing a frame
 FULL_CAPACITY_WELLS = 12                                # wells in a full dish; the times are also projected to this
@@ -54,14 +54,14 @@ AUTOFOCUS_ACCELERATION = 1.0                    # mm/s^2
 AUTOFOCUS_METRIC = "laplacian"                  # focus score: "laplacian" (variance) or "tenengrad"
 
 # Steps 1 and 2: specimen detection (CellDetection.py: strongest cell-sized patch of contrast)
-DETECTION_CONFIDENCE = 3.0      # detection confidence below this = no specimen, the well is skipped;
+DETECTION_CONFIDENCE = 5.5      # detection confidence below this = no specimen, the well is skipped;
                                 # cell size and debris filter are set at the top of CellDetection.py
 ROI_SIZE = 450                  # px, square camera ROI centered on the detected specimen
 
 # Step 3: focal plane slicing
-SWEEP_DISTANCE = 0.30           # mm, each sweep goes between base focus + this and base focus - this
-SWEEP_VELOCITY = 0.15           # mm/s
-SWEEP_ACCELERATION = 1.0        # mm/s^2
+SWEEP_DISTANCE = 0.15           # mm, each sweep goes between base focus + this and base focus - this
+SWEEP_VELOCITY = 0.35           # mm/s
+SWEEP_ACCELERATION = 5.0        # mm/s^2
 SAVE_WORKERS = 4                # threads saving frames in the background while the routine moves on
 
 # Step 4: filtering the out-of-focus frames
@@ -70,11 +70,11 @@ WEIGHT_LAPLACIAN = 0.5          # weight of the Laplacian variance in the focus 
 WEIGHT_TENENGRAD = 0.5          # weight of the Tenengrad in the focus score (both weights add up to 1)
 SLOPE_FRACTION = 0.30           # focus counts as "moving" while the slope is above this share of the steepest slope;
                                 # lower keeps more of the out-of-focus frames at both ends
-KEEP_DISCARDED_FRAMES = True    # True: out-of-focus frames are moved to Log/Discarded/Well_x; False: deleted
+KEEP_DISCARDED_FRAMES = False    # True: out-of-focus frames are moved to Log/Discarded/Well_x; False: deleted
 
 # Step 5: deliverable slices
 NUMBER_OF_SLICES = 16                               # images delivered per well, evenly spaced in Z
-SLICES_DIR = Path("Deliverable Image") / "Slices"   # created inside each Well_x folder
+SLICES_DIR = Path("Deliverable Image")              # created inside each Well_x folder
 
 # Log (Run_x/Log)
 LOG_DIR_NAME = "Log"
@@ -573,8 +573,7 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
         log["run"]["start_position_mm"] = {"x": x_motor.get_position(), "y": y_motor.get_position(),
                                            "z": z_motor.get_position()}
 
-        # Calibrate the well positions: the stage must start on well 1
-        culture.dish.calibrate_wells([log["run"]["start_position_mm"]["x"], log["run"]["start_position_mm"]["y"]])
+        # Log data
         log["run"]["well_positions_mm"] = {str(i + 1): list(xy) for i, xy in enumerate(culture.dish.well)}
 
         # XY velocity and acceleration for the whole routine (the original ones are restored at the end)
@@ -1031,9 +1030,5 @@ def test_sweep_one_cycle(
 # Only runs when this file is executed directly, not when it's imported (e.g. by Culture_UI.py)
 if __name__ == "__main__":
     culture = C_Culture()
-    specified_wells = [1, 2, 3, 4, 5, 7, 8, 9, 11, 12]
     input("Press enter to begin")
-    test_sweep_two_cycles(
-        culture,
-        specified_wells
-        )
+    test_sweep_two_cycles(culture)

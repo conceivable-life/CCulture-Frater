@@ -27,7 +27,7 @@ CELL_DIAMETER = 320             # approximate cell diameter in full-resolution p
 DEBRIS_WIDTH = 11               # dark things thinner than this (px, at 1/4 scale) are erased
 DARK_FRACTION = 0.25            # darker than this fraction of the bright level = well wall
 CONTRAST_CAP_PERCENTILE = 99.0  # contrast above this percentile is capped
-CONFIDENCE_THRESH = 2.0         # peak / median contrast below this = "no cell found"
+CONFIDENCE_THRESH = 7.0         # peak / median contrast below this = "no cell found"
 
 TEST_FOLDER = Path(__file__).with_name("RAW initial z")
 DISPLAY_SIZE = 775              # size of the cv2 window in test_detection
