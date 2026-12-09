@@ -226,9 +226,18 @@ class LinearZaber(Zaber):
     # these raise errors instead of printing them.
     # ------------------------------------------------------------------
 
-    def move_absolute(self, position: float, wait: bool=True) -> None:
-        """Moves to an absolute position (mm)"""
-        self._axis.move_absolute(position, self._length_units, wait_until_idle=wait)
+    def move_absolute(self, position: float, wait: bool=True,
+                      velocity: float=0, acceleration: float=0) -> None:
+        """
+        Moves to an absolute position (mm). velocity (mm/s) and acceleration (mm/s^2)
+        apply to this move only; 0 means use the axis' maxspeed / accel settings.
+        """
+        self._axis.move_absolute(
+            position, self._length_units, wait_until_idle=wait,
+            velocity=velocity, velocity_unit=self._velocity_units,
+            acceleration=acceleration,
+            acceleration_unit=zm_units.ACCELERATION_MILLIMETRES_PER_SECOND_SQUARED,
+        )
 
     def move_relative(self, distance: float, wait: bool=True) -> None:
         """Moves by a distance from the current position (mm)"""

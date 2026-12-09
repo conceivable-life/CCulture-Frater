@@ -73,9 +73,50 @@ def test_zaber_movement():
         controller.close()
     print("Zaber movement test done")
 
+def test_autofocus(distance: float = 0.3):
+    """
+    Opens the camera stream and looks for the specimen where the stage is now (CellDetection,
+    settings from Routine.py). If found, sets the ROI on it and autofocuses from
+    current Z - distance to current Z + distance. Closes the stream at the end.
+    """
+    # Imported here so the other tests don't need the Routine / autofocus dependencies
+    import Routine as R
+    from AutofocusSystem import AutofocusSystem
+
+    config = _load_config()
+    camera = CameraAlvium(**config["camera"])
+    controller, motors = _connect_zabers(config)
+    z_motor = motors["zaber_z"]
+    try:
+        camera.show_stream()
+        camera.ROI = R.FULL_ROI
+        sleep(R.SETTLE_TIME)
+
+        confidence, roi = R._find_specimen(camera)
+        if confidence < R.DETECTION_CONFIDENCE:
+            print(f"Specimen not found (confidence {confidence:.2f})")
+            return
+        print(f"Specimen found: confidence {confidence:.2f}, ROI {roi}")
+
+        camera.ROI = roi
+        sleep(R.SETTLE_TIME)
+        current_z = z_motor.get_position()
+        autofocus = AutofocusSystem(camera, z_motor, R.Z_TRAVEL_VELOCITY, R.Z_TRAVEL_ACCELERATION)
+        best_z = autofocus.standard_autofocus(
+            current_z - distance, current_z + distance,
+            velocity=R.AUTOFOCUS_VELOCITY, acceleration=R.AUTOFOCUS_ACCELERATION,
+            metric=R.AUTOFOCUS_METRIC,
+        )
+        print(f"Autofocus done: best focus {best_z:.4f} mm (started at {current_z:.4f} mm)")
+    finally:
+        camera.ROI = R.FULL_ROI
+        camera.stop_stream()
+        controller.close()
+    print("Autofocus test done")
 
 # Only runs when this file is executed directly. Comment out the tests you don't want.
 if __name__ == "__main__":
     test_camera()
     test_zaber_positions()
     # test_zaber_movement()
+    # test_autofocus()
