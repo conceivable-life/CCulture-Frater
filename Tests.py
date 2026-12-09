@@ -118,13 +118,90 @@ def test_autofocus(distance: float = 0.2):
         controller.close()
     print("Autofocus test done")
 
+IMAGES_DIR = Path(r"C:\Users\rober\Downloads\CultureImgs")
+
+def _png_header(path: Path) -> tuple[int, int, int, int]:
+    """Reads width, height, bit depth and color type straight from the PNG IHDR chunk."""
+    with open(path, "rb") as file:
+        head = file.read(26)
+    if head[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"{path.name} is not a PNG")
+    width = int.from_bytes(head[16:20], "big")
+    height = int.from_bytes(head[20:24], "big")
+    return width, height, head[24], head[25]  # color type: 0 gray, 2 RGB, 4 gray+alpha, 6 RGBA
+
+def _describe_image(path: Path) -> dict:
+    """Bit depth in the file vs. bits actually used by the pixel values."""
+    import cv2
+    import numpy as np
+
+    width, height, png_bits, color_type = _png_header(path)
+    image = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    values = image.astype(np.uint32)
+    used = int(np.bitwise_or.reduce(values, axis=None))  # every bit set in any pixel
+    low_zero_bits = (used & -used).bit_length() - 1 if used else 0  # trailing zero bits shared by all pixels
+    unique = np.unique(values)
+    channels = 1 if image.ndim == 2 else image.shape[2]
+    same_channels = channels > 1 and all((image[..., 0] == image[..., c]).all() for c in range(1, channels))
+    raw_bytes = image.nbytes
+    file_bytes = path.stat().st_size
+    return {
+        "name": path.name, "size": (width, height), "png_bits": png_bits, "color_type": color_type,
+        "channels": channels, "same_channels": same_channels,
+        "dtype": str(image.dtype), "min": int(values.min()), "max": int(values.max()),
+        "unique": len(unique), "low_zero_bits": low_zero_bits,
+        "effective_bits": int(values.max() >> low_zero_bits).bit_length(),
+        "file_kb": file_bytes / 1024, "raw_kb": raw_bytes / 1024, "ratio": raw_bytes / file_bytes,
+    }
+
+def test_image_bit_depth(images_dir: Path = IMAGES_DIR):
+    """
+    Explains why the Mono8 and Mono12 PNGs are about the same size: for each folder in images_dir,
+    prints the PNG bit depth, the range of values, how many distinct values there are and how many
+    bits really carry information, and how well PNG compressed them.
+    """
+    import numpy as np
+
+    folders = sorted(p for p in images_dir.iterdir() if p.is_dir()) or [images_dir]
+    summaries = {}
+    for folder in folders:
+        images = sorted(folder.glob("*.png"))
+        if not images:
+            continue
+        print(f"\n=== {folder.name} ({len(images)} images) ===")
+        print(f"{'file':<28}{'WxH':>11}{'png':>5}{'ch':>4}{'dtype':>8}{'min':>7}{'max':>7}{'unique':>8}"
+              f"{'0-LSB':>7}{'eff.bits':>9}{'file KB':>9}{'raw KB':>8}{'ratio':>7}")
+        rows = [_describe_image(p) for p in images]
+        for r in rows:
+            print(f"{r['name']:<28}{r['size'][0]:>5}x{r['size'][1]:<5}{r['png_bits']:>5}{r['channels']:>4}{r['dtype']:>8}"
+                  f"{r['min']:>7}{r['max']:>7}{r['unique']:>8}{r['low_zero_bits']:>7}{r['effective_bits']:>9}"
+                  f"{r['file_kb']:>9.0f}{r['raw_kb']:>8.0f}{r['ratio']:>7.2f}")
+        summaries[folder.name] = rows
+
+    print("\n=== Summary ===")
+    for name, rows in summaries.items():
+        r = rows[0]
+        mean_kb = np.mean([x["file_kb"] for x in rows])
+        mean_unique = np.mean([x["unique"] for x in rows])
+        print(f"{name}: {r['png_bits']}-bit PNG, {r['channels']} channel(s), {r['dtype']}, values use {r['effective_bits']} bits "
+              f"(lowest {r['low_zero_bits']} always 0), ~{mean_unique:.0f} distinct values, "
+              f"~{mean_kb:.0f} KB/file, raw {r['raw_kb']:.0f} KB -> compressed x{np.mean([x['ratio'] for x in rows]):.1f}")
+        if r["same_channels"]:
+            print(f"  -> {r['channels']} identical channels: a gray image saved as color, "
+                  f"{r['channels']}x the data of a 1-channel PNG (frame was Bgr8, not Mono8).")
+        if r["png_bits"] == 16 and r["unique"] <= 256:
+            print("  -> 16-bit file but <= 256 distinct values: the data is really 8-bit.")
+        if r["png_bits"] == 16 and r["max"] < 2 ** 12:
+            print("  -> values stay under 4096: raw 12-bit, not scaled to 16 bits.")
+
 # Only runs when this file is executed directly. Comment out the tests you don't want.
 if __name__ == "__main__":
+    test_image_bit_depth()
     # input("Press enter to test camera")
     # test_camera()
     # input("Press enter to print zaber positions")
     # test_zaber_positions()
     # print("Press enter to test zaber movement")
     # test_zaber_movement()
-    input("Press enter to start autofocus test")
-    test_autofocus()
+    # input("Press enter to start autofocus test")
+    # test_autofocus()

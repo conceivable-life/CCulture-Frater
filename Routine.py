@@ -68,7 +68,7 @@ SWEEP_DISTANCE = 0.15           # mm, each sweep goes between base focus + this 
 SWEEP_VELOCITY = 0.35           # mm/s
 SWEEP_ACCELERATION = 5.0        # mm/s^2
 SAVE_WORKERS = 4                # threads saving frames in the background while the routine moves on
-SWEEP_PIXEL_FORMAT = PixelFormat.Mono12     # format of the sweep frames only; more than 8 bits = 16-bit PNG
+SWEEP_PIXEL_FORMAT = PixelFormat.Mono8     # format of the sweep frames only; more than 8 bits = 16-bit PNG
 SCALE_TO_16_BIT = True          # True: 12-bit values saved x16 (0-65520) so viewers show them right, >> 4 gives
                                 # the raw value back; False: raw 0-4095 (looks almost black in viewers)
 
