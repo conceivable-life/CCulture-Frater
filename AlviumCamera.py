@@ -1015,22 +1015,22 @@ class CameraAlvium():
             if w != width or h != height:
                 frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
             
-            # Show FPS
-            new_frtime = time()
-            if new_frtime - prev_frtime > 0:
-                fps = 'FPS: {:.1f}'.format(1 / (new_frtime - prev_frtime))
-                cv2.putText(frame, fps, fps_txt_pos, cv2.FONT_HERSHEY_SIMPLEX, 0.8, (20, 255, 0), 1)
-            prev_frtime = new_frtime
-            # Time elapsed since streaming started
-            actual_time = new_frtime - start_time
-            # Format elapsed time
-            minutes, seconds = divmod(actual_time, 60)
-            hours, minutes = divmod(minutes, 60)
-            elapsed_time = '{}:{:02d}:{:02d}'.format(
-                int(hours),
-                int(minutes),int(seconds)
-            )
-            cv2.putText(frame, elapsed_time, (0, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (20, 255, 155), 1)
+            # # Show FPS
+            # new_frtime = time()
+            # if new_frtime - prev_frtime > 0:
+            #     fps = 'FPS: {:.1f}'.format(1 / (new_frtime - prev_frtime))
+            #     cv2.putText(frame, fps, fps_txt_pos, cv2.FONT_HERSHEY_SIMPLEX, 0.8, (20, 255, 0), 1)
+            # prev_frtime = new_frtime
+            # # Time elapsed since streaming started
+            # actual_time = new_frtime - start_time
+            # # Format elapsed time
+            # minutes, seconds = divmod(actual_time, 60)
+            # hours, minutes = divmod(minutes, 60)
+            # elapsed_time = '{}:{:02d}:{:02d}'.format(
+            #     int(hours),
+            #     int(minutes),int(seconds)
+            # )
+            # cv2.putText(frame, elapsed_time, (0, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (20, 255, 155), 1)
             cv2.imshow(window_name, frame)
             window_created = True
             

@@ -47,7 +47,7 @@ SLICES_DIR = Path("Deliverable Image") / "Slices"   # created inside each Well_x
 
 # Moving focus frames (get_moving_focus_frames)
 MOVING_FOCUS_DIR = Path("Moving Focus")             # created inside each Well_x folder
-SLOPE_FRACTION = 0.30       # focus counts as "moving" while the slope is above this share of the steepest slope
+SLOPE_FRACTION = 0.4       # focus counts as "moving" while the slope is above this share of the steepest slope
                             # (0.10 keeps about +/- 2.8 sigma of a Gaussian bell; lower = keep more of the tails)
 
 
