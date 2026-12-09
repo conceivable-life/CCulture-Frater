@@ -27,7 +27,6 @@ def _load_config() -> dict:
     with open(CONFIG_PATH, "r", encoding="utf-8") as file:
         return json.load(file)
 
-
 def _connect_zabers(config: dict) -> tuple[ZaberController, dict[str, LinearZaber]]:
     """Opens one connection to the Zaber gateway and returns the 3 motors by name."""
     controller = ZaberController(
@@ -40,7 +39,6 @@ def _connect_zabers(config: dict) -> tuple[ZaberController, dict[str, LinearZabe
         motors[name] = LinearZaber(axes[0], name=name)
     return controller, motors
 
-
 def test_camera(seconds: float = 5):
     """Connects to the camera, shows the stream for a few seconds, then stops it."""
     config = _load_config()
@@ -49,7 +47,6 @@ def test_camera(seconds: float = 5):
     sleep(seconds)
     camera.stop_stream()
     print("Camera test done")
-
 
 def test_zaber_positions():
     """Connects to the 3 motors and prints their positions. Nothing moves."""
@@ -61,7 +58,6 @@ def test_zaber_positions():
     finally:
         controller.close()
     print("Zaber positions test done")
-
 
 def test_zaber_movement():
     """Moves each motor, one at a time, to TARGET_X / TARGET_Y / TARGET_Z."""

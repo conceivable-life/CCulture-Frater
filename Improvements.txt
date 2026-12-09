@@ -1,0 +1,5 @@
+- Autofocus on edge of well to get real height to look for embryo
+
+TODO:
+    - Have routines ready where it does everything (autofocus on embryo, look for embryos, return with sweep, return camera to default settings and same thing with one cycle)
+    - Have script to test standalone stuff

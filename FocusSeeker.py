@@ -39,7 +39,6 @@ WEIGHT_TENENGRAD = 0.5
 # Light blur before measuring, so camera noise isn't mistaken for sharp detail.
 # Set to 0 to turn it off; must be odd otherwise.
 BLUR_KERNEL = 3
-
 DISPLAY_MAX_SIZE = 800          # the window is scaled up/down so the image's longest side is this
 
 # Deliverable slices

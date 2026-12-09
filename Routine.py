@@ -189,49 +189,6 @@ def _valid_roi(box) -> list[int]:
 
 
 # Tests
-def test_sweep_simple(culture: C_Culture):
-    dict_of_focus = {
-        0: 12.62,
-        1: 12.52,
-        2: 12.52,
-        3: 12.52,
-        4: 12.52,
-        5: 12.52,
-        6: 12.52,
-        7: 12.52,
-        8: 12.52,
-        9: 12.42,
-        10: 12.42,
-        11: 12.42
-    }
-
-    steps = 0.01
-    amount_of_steps_down = 7
-    amount_of_steps_up = 7
-
-    culture.camera.show_stream()
-    sleep(1)
-
-    input("Press enter to move")
-    save_dir = r"C:\Users\rober\Pictures\Culture"
-    Path(save_dir).mkdir(parents=True, exist_ok=True)
-
-    for well in range(culture.dish.number_of_wells):
-        focus = dict_of_focus[well]
-        print(f"Moving to well {well+1} (focus {focus})")
-        culture.move_xy_to(culture.dish.well[well])
-
-        # Sweep from (focus - steps down) to (focus + steps up), one picture per step
-        for step in range(-amount_of_steps_down, amount_of_steps_up + 1):
-            culture.z_motor.move_absolute(focus + step * steps)
-            sleep(0.75)
-            z = round(culture.z_motor.get_position(), 3)
-            cv2.imwrite(f"{save_dir}\\Well_{well+1}_step_{step:+d}_z_{z}.png", culture.camera.get_frame().copy())
-
-    culture.move_xy_to(culture.dish.well[0])
-    sleep(0.5)
-    culture.camera.stop_stream()
-
 def test_sweep_two_cycles(
         culture: C_Culture,
         focus_position: float = None,
