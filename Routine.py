@@ -33,12 +33,12 @@ SAVE_DIR = Path(r"C:\Users\Diana\Documents\Culture")     # every run makes a Run
 CONFIG_PATH = Path(__file__).with_name("config.json")   # copied into each run's Log folder
 
 # Wells (numbered 1 to 12, as on the dish)
-SPECIFIED_WELLS = [1, 2, 3, 4, 5, 8, 9, 11, 12]                    # wells with a specimen; the external agent's list goes here
+SPECIFIED_WELLS = [1, 2, 3, 4, 5, 7, 8, 9, 11, 12]                    # wells with a specimen; the external agent's list goes here
 OPTIMIZED_ORDER = [6, 10, 12, 9, 5, 2, 1, 4, 8, 11, 7, 3]   # order the wells are visited in (shortest path)
 SETTLE_TIME = 0.75                                      # s to wait after a move or ROI change before grabbing a frame
 FULL_CAPACITY_WELLS = 12                                # wells in a full dish; the times are also projected to this
                                                         # many wells, adding the average well time per missing well
-SETTLE_TIME_ROI = 1.2
+SETTLE_TIME_ROI = 1
 
 # Motion
 XY_VELOCITY = 80                # mm/s, X and Y, whole routine
@@ -56,7 +56,7 @@ AUTOFOCUS_ACCELERATION = 1.0                    # mm/s^2
 AUTOFOCUS_METRIC = "laplacian"                  # focus score: "laplacian" (variance) or "tenengrad"
 
 # Steps 1 and 2: specimen detection (CellDetection.py: strongest cell-sized patch of contrast)
-DETECTION_CONFIDENCE = 5.5      # detection confidence below this = no specimen, the well is skipped;
+DETECTION_CONFIDENCE = 4.0      # detection confidence below this = no specimen, the well is skipped;
                                 # cell size and debris filter are set at the top of CellDetection.py
 ROI_SIZE = 450                  # px, square camera ROI centered on the detected specimen
 DETECTION_PIXEL_FORMAT = PixelFormat.Mono8  # format of every frame outside the sweeps (detection, autofocus)
