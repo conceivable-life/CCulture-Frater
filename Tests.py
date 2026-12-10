@@ -14,6 +14,7 @@ import json
 
 
 CONFIG_PATH = Path(__file__).with_name("config.json")
+IMAGES_DIR = Path(r"C:\Users\rober\Downloads\CultureImgs")
 
 # Positions (mm) each motor moves to in test_zaber_movement. Edit these.
 TARGET_X = 48
@@ -117,8 +118,6 @@ def test_autofocus(distance: float = 0.2):
         camera.stop_stream()
         controller.close()
     print("Autofocus test done")
-
-IMAGES_DIR = Path(r"C:\Users\rober\Downloads\CultureImgs")
 
 def _png_header(path: Path) -> tuple[int, int, int, int]:
     """Reads width, height, bit depth and color type straight from the PNG IHDR chunk."""

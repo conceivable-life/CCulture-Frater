@@ -477,7 +477,7 @@ def _camera_state(camera) -> dict:
             value = getattr(camera, name)
             if isinstance(value, (list, tuple)):
                 state[name] = list(value)
-            elif isinstance(value, (int, float)):
+            elif isinstance(value, (int, float)) and not hasattr(value, "name"):   # PixelFormat is an int enum
                 state[name] = round(float(value), 3)
             else:
                 state[name] = str(value)
@@ -504,6 +504,7 @@ def _write_summary_txt(path: Path, log: dict) -> None:
     run, times, af = log["run"], log["times"], log["autofocus"]
     lines = [
         f"Run {run['folder']}  ({run['started']} -> {run.get('finished', '?')})",
+        f"Approach: {run.get('approach', '?')}",
         f"Code: {run['git_commit']}",
         f"Specified wells: {run['specified_wells']}   visiting order: {run['order']}",
         f"Swept: {run['swept']}",
@@ -548,12 +549,407 @@ def _write_summary_txt(path: Path, log: dict) -> None:
 # Routines
 # =====================================================================================
 
+class _Run:
+    """Everything one run shares: folders, log, motors, camera and the start time."""
+    def __init__(self, culture: C_Culture, specified_wells: list[int], approach: str):
+        if specified_wells is None:
+            specified_wells = SPECIFIED_WELLS
+        self.order = [well for well in OPTIMIZED_ORDER if well in specified_wells]
+        if not self.order:
+            raise ValueError(f"None of the specified wells {specified_wells} is in OPTIMIZED_ORDER")
+        self.culture = culture
+        self.camera, self.z_motor = culture.camera, culture.z_motor
+        self.autofocus = AutofocusSystem(self.camera, self.z_motor, Z_TRAVEL_VELOCITY, Z_TRAVEL_ACCELERATION)
+
+        # One folder per run: Well_x folders with the frames, and Log with everything else
+        self.run_dir = SAVE_DIR / f"Run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        self.log_dir = self.run_dir / LOG_DIR_NAME
+        self.detection_dir = self.log_dir / "Detection"
+        self.full_roi_dir = self.run_dir / FULL_ROI_DIR_NAME
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+        # Everything printed from here on also goes to Log/console.log
+        self.console_file = open(self.log_dir / "console.log", "w", encoding="utf-8")
+        self.original_stdout, self.original_stderr = sys.stdout, sys.stderr
+        sys.stdout = _ConsoleLog(self.console_file, self.original_stdout)
+        sys.stderr = _ConsoleLog(self.console_file, self.original_stderr)
+
+        self.log = {
+            "run": {"folder": self.run_dir.name, "approach": approach,
+                    "started": datetime.now().isoformat(timespec="seconds"),
+                    "git_commit": _git_commit(), "specified_wells": list(specified_wells), "order": self.order,
+                    "swept": [], "skipped": {}, "disk_free_gb_before": _free_gb(SAVE_DIR)},
+            "times": {},            # s, whole-routine times
+            "autofocus": {},        # step 1
+            "wells": {},            # "well number" -> step 2 (detection), step 3 (sweep) and filter details
+            "detections": [],       # every detection, every Z tried
+            "errors": [],
+        }
+        self.times = self.log["times"]
+        self.sweeps = {}            # well number -> (Sweep, capture records), filtered at the end
+        self.original_xy = None
+        self.t_first_move = None
+        self.t0 = perf_counter()
+
+    def well_log(self, well: int) -> dict:
+        return self.log["wells"].setdefault(str(well), {})
+
+def _prepare(run: _Run) -> None:
+    """Settings and positions to the log, XY speeds for the routine, camera streaming at full sensor in 8 bits."""
+    culture, camera, log = run.culture, run.camera, run.log
+    x_motor, y_motor = culture.x_motor, culture.y_motor
+    print(f"Run folder: {run.run_dir}")
+    print(f"Approach: {log['run']['approach']}")
+    print(f"Wells, in visiting order: {run.order}")
+
+    # Settings and config of this run
+    settings = {"Routine": _settings(sys.modules[__name__]), "CellDetection": _settings(CellDetection)}
+    (run.log_dir / "settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    if CONFIG_PATH.exists():
+        shutil.copy2(CONFIG_PATH, run.log_dir / "config.json")
+
+    # Positions before anything moves (read while the motors are idle)
+    log["run"]["start_position_mm"] = {"x": x_motor.get_position(), "y": y_motor.get_position(),
+                                       "z": run.z_motor.get_position()}
+    log["run"]["well_positions_mm"] = {str(i + 1): list(xy) for i, xy in enumerate(culture.dish.well)}
+
+    # XY velocity and acceleration for the whole routine (the original ones are restored at the end)
+    run.original_xy = (x_motor.get_max_speed(), y_motor.get_max_speed(),
+                       x_motor.get_acceleration(), y_motor.get_acceleration())
+    x_motor.set_max_speed(XY_VELOCITY)
+    y_motor.set_max_speed(XY_VELOCITY)
+    x_motor.set_acceleration(XY_ACCELERATION)
+    y_motor.set_acceleration(XY_ACCELERATION)
+
+    # Camera streaming at full sensor, 8 bits
+    t = perf_counter()
+    if not camera.is_streaming:
+        camera.show_stream()
+    if camera.pixel_format != DETECTION_PIXEL_FORMAT:
+        camera.pixel_format = DETECTION_PIXEL_FORMAT
+    camera.ROI = FULL_ROI
+    run.times["camera_start_s"] = _since(t)
+
+def _step1_autofocus(run: _Run) -> float:
+    """
+    Step 1: in the first well, finds the specimen (SEARCH_OFFSETS around FOCUS_POSITION), puts the ROI
+    on it and autofocuses. Returns the base focus (FOCUS_POSITION if the specimen isn't found or it fails).
+    Ends with the camera back at full sensor.
+    """
+    culture, camera, z_motor, log, times = run.culture, run.camera, run.z_motor, run.log, run.times
+    first = run.order[0]
+    print("\nStep 1: autofocus")
+    t_step1 = run.t_first_move = perf_counter()
+    af = log["autofocus"]
+    af["well"] = first
+    af["tries"] = []
+    base_focus = FOCUS_POSITION
+    try:
+        t = perf_counter()
+        z_motor.move_absolute(FOCUS_POSITION, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
+        times["initial_z_move_s"] = _since(t)
+        t = perf_counter()
+        culture.move_xy_to(culture.dish.well[first - 1])
+        times["initial_xy_move_s"] = _since(t)
+
+        # Look for the specimen at the default focus, then a bit above and below it
+        found_z, found_roi = None, None
+        for offset in SEARCH_OFFSETS:
+            t_try = perf_counter()
+            z_try = FOCUS_POSITION + offset
+            z_motor.move_absolute(z_try, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
+            sleep(SETTLE_TIME)
+            confidence, roi, details = _find_specimen(camera, run.detection_dir, f"Step1_Well{first}_Z{z_try:.3f}")
+            details.update(step=1, well=first, z_mm=z_try, offset_mm=offset, total_s=_since(t_try))
+            log["detections"].append(details)
+            af["tries"].append(details)
+            print(f"Well {first}, Z {z_try:.3f} mm: detection confidence {confidence:.2f}")
+            if confidence >= DETECTION_CONFIDENCE:
+                found_z, found_roi = z_try, roi
+                print("SPECIMEN FOUND")
+                break
+
+        if found_z is None:
+            af["result"] = "no specimen found at any Z tried, base focus = FOCUS_POSITION"
+            print(f"No specimen found in well {first}, base focus = default {base_focus:.4f} mm")
+        else:
+            # ROI on the specimen, then sweep found Z +/- AUTOFOCUS_DISTANCE and go to the best focus
+            t = perf_counter()
+            camera.ROI = found_roi
+            sleep(SETTLE_TIME)
+            af["camera"] = _camera_state(camera)
+            t_sweep = perf_counter()
+            base_focus = run.autofocus.standard_autofocus(
+                found_z + AUTOFOCUS_DISTANCE, found_z - AUTOFOCUS_DISTANCE,
+                velocity=AUTOFOCUS_VELOCITY, acceleration=AUTOFOCUS_ACCELERATION,
+                metric=AUTOFOCUS_METRIC, plot_path=run.log_dir / "Autofocus" / "autofocus.png",
+            )
+            af["autofocus_s"] = _since(t_sweep)
+            camera.ROI = FULL_ROI
+            sleep(SETTLE_TIME_ROI)
+            af["roi_and_settle_s"] = round(t_sweep - t, 4)
+
+            # Fit details and every scored frame
+            result = run.autofocus.last_result
+            sweep = result["sweep"]
+            af.update(result="autofocus done", found_z_mm=found_z, roi=found_roi,
+                      sweep_mm=[round(sweep.start, 5), round(sweep.end, 5)], sweep_planned_s=round(sweep.duration, 4),
+                      frames_scored=len(result["scores"]), method=result["method"],
+                      metric=result["metric"], best_focus_mm=round(base_focus, 5))
+            if result["fit"] is not None:
+                amplitude, mu, sigma, offset = (float(v) for v in result["fit"])
+                predicted = _gaussian(result["timestamps"], *result["fit"])
+                residual = np.sum((result["scores"] - predicted) ** 2)
+                total = np.sum((result["scores"] - result["scores"].mean()) ** 2)
+                af.update(fit_amplitude=round(amplitude, 4), fit_offset=round(offset, 4),
+                          fit_center_mm=round(sweep.position_at(mu), 5),
+                          fit_width_s=round(abs(sigma), 5),
+                          fit_r_squared=round(1 - residual / total, 4) if total else None)
+            (run.log_dir / "Autofocus").mkdir(parents=True, exist_ok=True)
+            with open(run.log_dir / "Autofocus" / "autofocus_frames.csv", "w", newline="", encoding="utf-8") as file:
+                writer = csv.writer(file)
+                writer.writerow(["time_s", "z_mm", "score"])
+                for timestamp, z_value, score in zip(result["timestamps"], result["positions"], result["scores"]):
+                    writer.writerow([f"{timestamp - sweep.start_time:.6f}", f"{z_value:.6f}", f"{score:.6f}"])
+            print(f"Base focus = {base_focus:.4f} mm")
+    except Exception as e:
+        _log_error(log, "Step 1 (autofocus)", e)
+        base_focus = FOCUS_POSITION
+        af["result"] = f"error, base focus = FOCUS_POSITION: {e!r}"
+        camera.ROI = FULL_ROI
+    log["run"]["base_focus_mm"] = round(base_focus, 5)
+    times["step1_total_s"] = _since(t_step1)
+    return base_focus
+
+def _locate_specimen(run: _Run, well: int, base_focus: float) -> list[int] | None:
+    """
+    Step 2 for one well: XY to the well, then SEARCH_OFFSETS around the base focus until the specimen
+    is found (camera at full sensor). Saves Full ROI/Well_x.png, found or not.
+    Returns the camera ROI on the specimen, or None (not found or error: the well is logged as skipped).
+    """
+    culture, camera, log = run.culture, run.camera, run.log
+    w = run.well_log(well)
+    s2 = w["step2"] = {"tries": []}
+    t_well = perf_counter()
+    found_roi = None
+    best_frame, best_confidence = None, -1.0     # full-sensor image kept for Full ROI/Well_x.png
+    try:
+        t = perf_counter()
+        culture.move_xy_to(culture.dish.well[well - 1])
+        s2["xy_move_s"] = _since(t)
+
+        for offset in SEARCH_OFFSETS:
+            t_try = perf_counter()
+            z_try = base_focus + offset
+            t = perf_counter()
+            run.z_motor.move_absolute(z_try, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
+            z_move_s = _since(t)
+            sleep(SETTLE_TIME)
+            confidence, roi, details = _find_specimen(camera, run.detection_dir, f"Step2_Well{well}_Z{z_try:.3f}",
+                                                      return_frame=True)
+            frame = details.pop("frame", None)
+            if frame is not None and confidence > best_confidence:
+                best_frame, best_confidence = frame, confidence
+            details.update(step=2, well=well, z_mm=z_try, offset_mm=offset, z_move_s=z_move_s,
+                           settle_s=SETTLE_TIME, total_s=_since(t_try))
+            log["detections"].append(details)
+            s2["tries"].append(details)
+            if confidence >= DETECTION_CONFIDENCE:
+                found_roi = roi
+                s2.update(found_at_z_mm=z_try, roi=roi)
+                print(f"Well {well}: specimen found at Z {z_try:.3f} mm, confidence {confidence:.2f}, ROI {roi}")
+                break
+            print(f"Well {well}, Z {z_try:.3f} mm: confidence {confidence:.2f} below {DETECTION_CONFIDENCE}")
+
+        if found_roi is None:
+            best = max(d["confidence"] for d in s2["tries"])
+            reason = f"specimen not found at any of {len(SEARCH_OFFSETS)} Z tried (best confidence {best})"
+            log["run"]["skipped"][str(well)] = reason
+            w["result"] = "skipped: specimen not found"
+            print(f"Well {well}: {reason}, skipped")
+    except Exception as e:
+        _log_error(log, f"Step 2, well {well}", e)
+        found_roi = None
+        log["run"]["skipped"][str(well)] = f"error in step 2: {e!r}"
+        w["result"] = "skipped: error in step 2"
+
+    # One full-sensor image per well, found or not: the try that found it (the best one), else the best try
+    if best_frame is not None:
+        _save_in_background(run.full_roi_dir / f"Well_{well}.png", best_frame)
+        s2["full_roi_image"] = f"{FULL_ROI_DIR_NAME}/Well_{well}.png (confidence {best_confidence:.3f})"
+    else:
+        s2["full_roi_image"] = "none: no frame was grabbed"
+        print(f"Well {well}: no full-sensor frame to save")
+    s2["total_s"] = _since(t_well)
+    return found_roi
+
+def _sweep_well(run: _Run, well: int, roi: list[int], sweep_start: float, sweep_end: float,
+                move_xy: bool) -> bool:
+    """
+    Step 3 for one well: (XY to the well if move_xy), Z to sweep_start, ROI on the specimen,
+    SWEEP_PIXEL_FORMAT, then sweeps to sweep_end while the frames are captured and saved in Well_x.
+    The camera is left at the ROI and the sweep format. Returns True if swept (False: logged as skipped).
+    """
+    culture, camera, z_motor, log = run.culture, run.camera, run.z_motor, run.log
+    w = run.well_log(well)
+    s3 = w["step3"] = {}
+    t_well = perf_counter()
+    try:
+        if move_xy:
+            t = perf_counter()
+            culture.move_xy_to(culture.dish.well[well - 1])
+            s3["xy_move_s"] = _since(t)
+        # Z to the start of the sweep (if it's already there, it doesn't move)
+        t = perf_counter()
+        z_motor.move_absolute(sweep_start, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
+        s3["z_to_start_s"] = _since(t)
+        t = perf_counter()
+        camera.ROI = roi
+        s3["roi_change_s"] = _since(t)
+        if camera.pixel_format != SWEEP_PIXEL_FORMAT:
+            # After the ROI change, so the camera is never at full sensor in 12 bits
+            t = perf_counter()
+            camera.pixel_format = SWEEP_PIXEL_FORMAT
+            s3["pixel_format_change_s"] = _since(t)
+        sleep(SETTLE_TIME)
+        s3["camera"] = _camera_state(camera)
+        # Z read while the motor is idle, before the sweep starts (never during it)
+        s3["z_before_mm"] = round(z_motor.get_position(), 5)
+
+        # Capture while sweeping; the sweep's start time turns each frame's time into its Z
+        sweep = Sweep(sweep_start, sweep_end, SWEEP_VELOCITY, SWEEP_ACCELERATION)
+        capture_thread, stop_event, records = start_capture_of_frames(
+            camera, camera.framerate, run.run_dir / f"Well_{well}")
+        try:
+            sweep.begin()
+            z_motor.move_absolute(sweep_end, velocity=SWEEP_VELOCITY, acceleration=SWEEP_ACCELERATION)
+            s3["sweep_s"] = _since(sweep.start_time)
+        finally:
+            # Stop capturing even if the sweep fails; saving goes on in the background
+            stop_event.set()
+            capture_thread.join()
+        s3["z_after_mm"] = round(z_motor.get_position(), 5)
+        run.sweeps[well] = (sweep, records)
+
+        # Frame timing
+        stamps = np.array([t for t, _ in records])
+        gaps = np.diff(stamps) if len(stamps) > 1 else np.array([0.0])
+        fps = s3["camera"].get("framerate")
+        s3.update(sweep_mm=[round(sweep.start, 5), round(sweep.end, 5)], sweep_planned_s=round(sweep.duration, 4),
+                  frames=len(records),
+                  real_fps=round((len(stamps) - 1) / (stamps[-1] - stamps[0]), 2) if len(stamps) > 1 else 0,
+                  largest_gap_ms=round(float(gaps.max()) * 1000, 2),
+                  expected_frames=int(sweep.duration * fps) if isinstance(fps, float) else None)
+        s3["frames_missed"] = (max(0, s3["expected_frames"] - len(records))
+                               if s3["expected_frames"] is not None else None)
+        log["run"]["swept"].append(well)
+        w["result"] = "swept"
+        print(f"Well {well}: swept {sweep_start:.3f} -> {sweep_end:.3f} mm, {len(records)} frames, "
+              f"{s3['real_fps']} fps, largest gap {s3['largest_gap_ms']} ms")
+        swept = True
+    except Exception as e:
+        _log_error(log, f"Step 3, well {well}", e)
+        log["run"]["skipped"][str(well)] = f"error in step 3: {e!r}"
+        w["result"] = "skipped: error in step 3"
+        swept = False
+    s3["total_s"] = _since(t_well)
+    return swept
+
+def _camera_to_detection(run: _Run) -> float:
+    """Camera back to DETECTION_PIXEL_FORMAT (first, so it's never full sensor in 12 bits) and full sensor. Returns s."""
+    t = perf_counter()
+    if run.camera.pixel_format != DETECTION_PIXEL_FORMAT:
+        run.camera.pixel_format = DETECTION_PIXEL_FORMAT
+    run.camera.ROI = FULL_ROI
+    return _since(t)
+
+def _finish(run: _Run) -> None:
+    """
+    Always runs at the end: restores motors and camera, waits for the saves, Steps 4 and 5 on every
+    swept well, the projection to FULL_CAPACITY_WELLS, then summary.json / summary.txt.
+    """
+    log, times, culture = run.log, run.times, run.culture
+    try:
+        if run.original_xy is not None:
+            culture.x_motor.set_max_speed(run.original_xy[0])
+            culture.y_motor.set_max_speed(run.original_xy[1])
+            culture.x_motor.set_acceleration(run.original_xy[2])
+            culture.y_motor.set_acceleration(run.original_xy[3])
+        _camera_to_detection(run)
+        run.camera.stop_stream()
+    except Exception as e:
+        _log_error(log, "restoring motors and camera", e)
+
+    try:
+        # Time of the moves and captures, without the saving tail
+        times["routine_s"] = _since(run.t0)
+        t = perf_counter()
+        failed_saves = wait_for_saves()
+        times["waiting_for_saves_s"] = _since(t)
+        log["run"]["failed_saves"] = failed_saves
+
+        # ------------------------------------------------------------------
+        # Steps 4 and 5: keep the frames where the focus moves, pick the slices
+        # ------------------------------------------------------------------
+        print("\nSteps 4 and 5: filtering and slices")
+        t = perf_counter()
+        for well, (sweep, records) in run.sweeps.items():
+            w = log["wells"][str(well)]
+            w["step3"]["frames_not_saved"] = sum(not p.exists() for _, p in records)
+            t_well = perf_counter()
+            try:
+                w["filter"] = _filter_and_pick_slices(run.run_dir / f"Well_{well}", sweep, records, run.log_dir)
+            except Exception as e:
+                _log_error(log, f"Steps 4 and 5, well {well}", e)
+                w["filter"] = {"error": repr(e)}
+                w["result"] = "swept, but filtering failed"
+            w["filter"]["total_s"] = _since(t_well)
+        times["filter_and_slices_s"] = _since(t)
+        times["total_s"] = _since(run.t0)
+
+        print(f"Routine finished in {times['routine_s']:.2f} s ({times['total_s']:.2f} s including saving "
+              f"and filtering), results in {run.run_dir}")
+
+        # Projection to a full dish: each well missing from this run (e.g. out of travel) is
+        # counted at the average time of the wells that were swept
+        missing = FULL_CAPACITY_WELLS - len(run.order)
+        per_well = [log["wells"][str(well)]["step2_plus_step3_s"] for well in log["run"]["swept"]
+                    if "step2_plus_step3_s" in log["wells"][str(well)]]
+        per_well_filter = [log["wells"][str(well)]["filter"]["total_s"] for well in run.sweeps]
+        if per_well:
+            average = float(np.mean(per_well))
+            average_filter = float(np.mean(per_well_filter)) if per_well_filter else 0.0
+            times["average_per_well_s"] = round(average, 4)
+            times["average_filter_per_well_s"] = round(average_filter, 4)
+            times["wells_missing_to_full"] = missing
+            times[f"routine_projected_{FULL_CAPACITY_WELLS}_wells_s"] = round(
+                times["routine_s"] + missing * average, 2)
+            times[f"total_projected_{FULL_CAPACITY_WELLS}_wells_s"] = round(
+                times["total_s"] + missing * (average + average_filter), 2)
+            print(f"Projected to {FULL_CAPACITY_WELLS} wells ({missing} missing x {average:.2f} s per well): "
+                  f"{times[f'routine_projected_{FULL_CAPACITY_WELLS}_wells_s']:.2f} s "
+                  f"({times[f'total_projected_{FULL_CAPACITY_WELLS}_wells_s']:.2f} s including saving and filtering)")
+    except Exception as e:
+        _log_error(log, "saving, filtering and slices", e)
+    finally:
+        # Summary files, then console back to normal
+        log["run"]["finished"] = datetime.now().isoformat(timespec="seconds")
+        log["run"]["disk_free_gb_after"] = _free_gb(SAVE_DIR)
+        try:
+            (run.log_dir / "summary.json").write_text(json.dumps(log, indent=2, default=_to_json), encoding="utf-8")
+            _write_summary_txt(run.log_dir / "summary.txt", log)
+        except Exception as e:
+            _log_error(log, "writing the summary", e)
+        sys.stdout, sys.stderr = run.original_stdout, run.original_stderr
+        run.console_file.close()
+
 def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None):
     """
-    Full routine. Settings are at the top of this file.
+    Full routine, two cycles over the dish. Settings are at the top of this file.
       Step 1  Autofocus: find the specimen in the first well and focus on it -> base focus.
       Step 2  Specimen location: in every specified well, find the specimen and keep its ROI.
-      Step 3  Focal plane slicing: in every well with a specimen, sweep Z while saving frames.
+      Step 3  Focal plane slicing: back through the wells with a specimen, sweep Z while saving frames
+              (each well sweeps the opposite way to the one before).
       Step 4  Filter: remove the frames where the focus isn't moving (before/after the specimen).
       Step 5  Slices: copy NUMBER_OF_SLICES frames evenly spaced in Z to Deliverable Image/Slices.
     A well where the specimen isn't found at any Z tried, or where something fails, is skipped
@@ -561,539 +957,105 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
     specified_wells: well numbers (1-12) with a specimen. None = SPECIFIED_WELLS.
     Returns the run folder.
     """
-    if specified_wells is None:
-        specified_wells = SPECIFIED_WELLS
-    order = [well for well in OPTIMIZED_ORDER if well in specified_wells]
-    if not order:
-        raise ValueError(f"None of the specified wells {specified_wells} is in OPTIMIZED_ORDER")
-
-    camera, x_motor, y_motor, z_motor = culture.camera, culture.x_motor, culture.y_motor, culture.z_motor
-    autofocus = AutofocusSystem(camera, z_motor, Z_TRAVEL_VELOCITY, Z_TRAVEL_ACCELERATION)
-
-    # One folder per run: Well_x folders with the frames, and Log with everything else
-    run_dir = SAVE_DIR / f"Run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    log_dir = run_dir / LOG_DIR_NAME
-    detection_dir = log_dir / "Detection"
-    full_roi_dir = run_dir / FULL_ROI_DIR_NAME
-    log_dir.mkdir(parents=True, exist_ok=True)
-
-    # Everything printed from here on also goes to Log/console.log
-    console_file = open(log_dir / "console.log", "w", encoding="utf-8")
-    original_stdout, original_stderr = sys.stdout, sys.stderr
-    sys.stdout = _ConsoleLog(console_file, original_stdout)
-    sys.stderr = _ConsoleLog(console_file, original_stderr)
-
-    log = {
-        "run": {"folder": run_dir.name, "started": datetime.now().isoformat(timespec="seconds"),
-                "git_commit": _git_commit(), "specified_wells": list(specified_wells), "order": order,
-                "swept": [], "skipped": {}, "disk_free_gb_before": _free_gb(SAVE_DIR)},
-        "times": {},            # s, whole-routine times
-        "autofocus": {},        # step 1
-        "wells": {},            # "well number" -> step 2, step 3 and filter details
-        "detections": [],       # every detection, every Z tried
-        "errors": [],
-    }
-    times = log["times"]
-    rois = {}       # well number -> camera ROI around its specimen
-    sweeps = {}     # well number -> (Sweep, capture records)
-    original_xy = None
-    t0 = perf_counter()
-
+    run = _Run(culture, specified_wells, "two-pass: detection in every well first, then the sweep in every well")
     try:
-        print(f"Run folder: {run_dir}")
-        print(f"Wells, in visiting order: {order}")
+        _prepare(run)
+        base_focus = _step1_autofocus(run)
 
-        # Settings and config of this run
-        settings = {"Routine": _settings(sys.modules[__name__]), "CellDetection": _settings(CellDetection)}
-        (log_dir / "settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
-        if CONFIG_PATH.exists():
-            shutil.copy2(CONFIG_PATH, log_dir / "config.json")
-
-        # Positions before anything moves (read while the motors are idle)
-        log["run"]["start_position_mm"] = {"x": x_motor.get_position(), "y": y_motor.get_position(),
-                                           "z": z_motor.get_position()}
-
-        # Log data
-        log["run"]["well_positions_mm"] = {str(i + 1): list(xy) for i, xy in enumerate(culture.dish.well)}
-
-        # XY velocity and acceleration for the whole routine (the original ones are restored at the end)
-        original_xy = (x_motor.get_max_speed(), y_motor.get_max_speed(),
-                       x_motor.get_acceleration(), y_motor.get_acceleration())
-        x_motor.set_max_speed(XY_VELOCITY)
-        y_motor.set_max_speed(XY_VELOCITY)
-        x_motor.set_acceleration(XY_ACCELERATION)
-        y_motor.set_acceleration(XY_ACCELERATION)
-
-        # Camera streaming at full sensor, 8 bits
-        t = perf_counter()
-        if not camera.is_streaming:
-            camera.show_stream()
-        if camera.pixel_format != DETECTION_PIXEL_FORMAT:
-            camera.pixel_format = DETECTION_PIXEL_FORMAT
-        camera.ROI = FULL_ROI
-        times["camera_start_s"] = _since(t)
-
-        # ------------------------------------------------------------------
-        # Step 1: autofocus on the specimen of the first well
-        # ------------------------------------------------------------------
-        print("\nStep 1: autofocus")
-        t_step1 = t_first_move = perf_counter()
-        af = log["autofocus"]
-        af["well"] = order[0]
-        af["tries"] = []
-        base_focus = FOCUS_POSITION
-        try:
-            t = perf_counter()
-            z_motor.move_absolute(FOCUS_POSITION, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
-            times["initial_z_move_s"] = _since(t)
-            t = perf_counter()
-            culture.move_xy_to(culture.dish.well[order[0] - 1])
-            times["initial_xy_move_s"] = _since(t)
-
-            # Look for the specimen at the default focus, then a bit above and below it
-            found_z, found_roi = None, None
-            for offset in SEARCH_OFFSETS:
-                t_try = perf_counter()
-                z_try = FOCUS_POSITION + offset
-                z_motor.move_absolute(z_try, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
-                sleep(SETTLE_TIME)
-                confidence, roi, details = _find_specimen(
-                    camera, detection_dir, f"Step1_Well{order[0]}_Z{z_try:.3f}")
-                details.update(step=1, well=order[0], z_mm=z_try, offset_mm=offset, total_s=_since(t_try))
-                log["detections"].append(details)
-                af["tries"].append(details)
-                print(f"Well {order[0]}, Z {z_try:.3f} mm: detection confidence {confidence:.2f}")
-                if confidence >= DETECTION_CONFIDENCE:
-                    found_z, found_roi = z_try, roi
-                    print("SPECIMEN FOUND")
-                    break
-
-            if found_z is None:
-                af["result"] = "no specimen found at any Z tried, base focus = FOCUS_POSITION"
-                print(f"No specimen found in well {order[0]}, base focus = default {base_focus:.4f} mm")
-            else:
-                # ROI on the specimen, then sweep found Z +/- AUTOFOCUS_DISTANCE and go to the best focus
-                t = perf_counter()
-                camera.ROI = found_roi
-                sleep(SETTLE_TIME)
-                af["camera"] = _camera_state(camera)
-                t_sweep = perf_counter()
-                base_focus = autofocus.standard_autofocus(
-                    found_z + AUTOFOCUS_DISTANCE, found_z - AUTOFOCUS_DISTANCE,
-                    velocity=AUTOFOCUS_VELOCITY, acceleration=AUTOFOCUS_ACCELERATION,
-                    metric=AUTOFOCUS_METRIC, plot_path=log_dir / "Autofocus" / "autofocus.png",
-                )
-                af["autofocus_s"] = _since(t_sweep)
-                camera.ROI = FULL_ROI
-                sleep(SETTLE_TIME_ROI)
-                af["roi_and_settle_s"] = round(t_sweep - t, 4)
-
-                # Fit details and every scored frame
-                result = autofocus.last_result
-                sweep = result["sweep"]
-                af.update(result="autofocus done", found_z_mm=found_z, roi=found_roi,
-                          sweep_mm=[round(sweep.start, 5), round(sweep.end, 5)], sweep_planned_s=round(sweep.duration, 4),
-                          frames_scored=len(result["scores"]), method=result["method"],
-                          metric=result["metric"], best_focus_mm=round(base_focus, 5))
-                if result["fit"] is not None:
-                    amplitude, mu, sigma, offset = (float(v) for v in result["fit"])
-                    predicted = _gaussian(result["timestamps"], *result["fit"])
-                    residual = np.sum((result["scores"] - predicted) ** 2)
-                    total = np.sum((result["scores"] - result["scores"].mean()) ** 2)
-                    af.update(fit_amplitude=round(amplitude, 4), fit_offset=round(offset, 4),
-                              fit_center_mm=round(sweep.position_at(mu), 5),
-                              fit_width_s=round(abs(sigma), 5),
-                              fit_r_squared=round(1 - residual / total, 4) if total else None)
-                (log_dir / "Autofocus").mkdir(parents=True, exist_ok=True)
-                with open(log_dir / "Autofocus" / "autofocus_frames.csv", "w", newline="", encoding="utf-8") as file:
-                    writer = csv.writer(file)
-                    writer.writerow(["time_s", "z_mm", "score"])
-                    for timestamp, z_value, score in zip(result["timestamps"], result["positions"], result["scores"]):
-                        writer.writerow([f"{timestamp - sweep.start_time:.6f}", f"{z_value:.6f}", f"{score:.6f}"])
-                print(f"Base focus = {base_focus:.4f} mm")
-        except Exception as e:
-            _log_error(log, "Step 1 (autofocus)", e)
-            base_focus = FOCUS_POSITION
-            af["result"] = f"error, base focus = FOCUS_POSITION: {e!r}"
-            camera.ROI = FULL_ROI
-        log["run"]["base_focus_mm"] = round(base_focus, 5)
-        times["step1_total_s"] = _since(t_step1)
-
-        # ------------------------------------------------------------------
-        # Step 2: find the specimen in every specified well, trying the same Z offsets around the base focus
-        # ------------------------------------------------------------------
+        # Step 2: find the specimen in every specified well
         print("\nStep 2: specimen location")
         t_step2 = perf_counter()
-        for well in order:
-            w = log["wells"].setdefault(str(well), {})
-            s2 = w["step2"] = {"tries": []}
-            t_well = perf_counter()
-            best_frame, best_confidence = None, -1.0     # full-sensor image kept for Full ROI/Well_x.png
-            try:
-                t = perf_counter()
-                culture.move_xy_to(culture.dish.well[well - 1])
-                s2["xy_move_s"] = _since(t)
+        rois = {}       # well number -> camera ROI around its specimen
+        for well in run.order:
+            roi = _locate_specimen(run, well, base_focus)
+            if roi is not None:
+                rois[well] = roi
+        run.times["step2_total_s"] = _since(t_step2)
 
-                for offset in SEARCH_OFFSETS:
-                    t_try = perf_counter()
-                    z_try = base_focus + offset
-                    t = perf_counter()
-                    z_motor.move_absolute(z_try, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
-                    z_move_s = _since(t)
-                    sleep(SETTLE_TIME)
-                    confidence, roi, details = _find_specimen(camera, detection_dir, f"Step2_Well{well}_Z{z_try:.3f}",
-                                                              return_frame=True)
-                    frame = details.pop("frame", None)
-                    if frame is not None and confidence > best_confidence:
-                        best_frame, best_confidence = frame, confidence
-                    details.update(step=2, well=well, z_mm=z_try, offset_mm=offset, z_move_s=z_move_s,
-                                   settle_s=SETTLE_TIME, total_s=_since(t_try))
-                    log["detections"].append(details)
-                    s2["tries"].append(details)
-                    if confidence >= DETECTION_CONFIDENCE:
-                        rois[well] = roi
-                        s2.update(found_at_z_mm=z_try, roi=roi)
-                        print(f"Well {well}: specimen found at Z {z_try:.3f} mm, confidence {confidence:.2f}, ROI {roi}")
-                        break
-                    print(f"Well {well}, Z {z_try:.3f} mm: confidence {confidence:.2f} below {DETECTION_CONFIDENCE}")
-
-                if well not in rois:
-                    best = max(d["confidence"] for d in s2["tries"])
-                    reason = f"specimen not found at any of {len(SEARCH_OFFSETS)} Z tried (best confidence {best})"
-                    log["run"]["skipped"][str(well)] = reason
-                    w["result"] = "skipped: specimen not found"
-                    print(f"Well {well}: {reason}, skipped")
-            except Exception as e:
-                _log_error(log, f"Step 2, well {well}", e)
-                rois.pop(well, None)
-                log["run"]["skipped"][str(well)] = f"error in step 2: {e!r}"
-                w["result"] = "skipped: error in step 2"
-
-            # One full-sensor image per well, found or not: the try that found it (the best one), else the best try
-            if best_frame is not None:
-                _save_in_background(full_roi_dir / f"Well_{well}.png", best_frame)
-                s2["full_roi_image"] = f"{FULL_ROI_DIR_NAME}/Well_{well}.png (confidence {best_confidence:.3f})"
-            else:
-                s2["full_roi_image"] = "none: no frame was grabbed"
-                print(f"Well {well}: no full-sensor frame to save")
-            s2["total_s"] = _since(t_well)
-        times["step2_total_s"] = _since(t_step2)
-
-        # ------------------------------------------------------------------
         # Step 3: sweep Z in every well with a specimen, saving the frames
-        # ------------------------------------------------------------------
         print("\nStep 3: focal plane slicing")
         t_step3 = perf_counter()
-        z_up, z_down = base_focus + SWEEP_DISTANCE, base_focus - SWEEP_DISTANCE
-        sweep_start, sweep_end = z_up, z_down
-
-        for well in reversed(order):            # backwards: starts at the well where step 2 ended
+        sweep_start, sweep_end = base_focus + SWEEP_DISTANCE, base_focus - SWEEP_DISTANCE
+        for well in reversed(run.order):            # backwards: starts at the well where step 2 ended
             if well not in rois:
                 continue
-            w = log["wells"][str(well)]
-            s3 = w["step3"] = {}
-            t_well = perf_counter()
-            try:
-                # XY to the well and Z to the start of the sweep (if it's already there, it doesn't move)
-                t = perf_counter()
-                culture.move_xy_to(culture.dish.well[well - 1])
-                s3["xy_move_s"] = _since(t)
-                t = perf_counter()
-                z_motor.move_absolute(sweep_start, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
-                s3["z_to_start_s"] = _since(t)
-                t = perf_counter()
-                camera.ROI = rois[well]
-                s3["roi_change_s"] = _since(t)
-                if camera.pixel_format != SWEEP_PIXEL_FORMAT:
-                    # Once, at the first well (after its ROI change, so it's never full sensor at 12 bits)
-                    t = perf_counter()
-                    camera.pixel_format = SWEEP_PIXEL_FORMAT
-                    s3["pixel_format_change_s"] = times["pixel_format_to_sweep_s"] = _since(t)
-                sleep(SETTLE_TIME)
-                s3["camera"] = _camera_state(camera)
-                # Z read while the motor is idle, before the sweep starts (never during it)
-                s3["z_before_mm"] = round(z_motor.get_position(), 5)
-
-                # Capture while sweeping; the sweep's start time turns each frame's time into its Z
-                sweep = Sweep(sweep_start, sweep_end, SWEEP_VELOCITY, SWEEP_ACCELERATION)
-                capture_thread, stop_event, records = start_capture_of_frames(
-                    camera, camera.framerate, run_dir / f"Well_{well}")
-                try:
-                    sweep.begin()
-                    z_motor.move_absolute(sweep_end, velocity=SWEEP_VELOCITY, acceleration=SWEEP_ACCELERATION)
-                    s3["sweep_s"] = _since(sweep.start_time)
-                finally:
-                    # Stop capturing even if the sweep fails; saving goes on in the background
-                    stop_event.set()
-                    capture_thread.join()
-                s3["z_after_mm"] = round(z_motor.get_position(), 5)
-                sweeps[well] = (sweep, records)
-
-                # Frame timing
-                stamps = np.array([t for t, _ in records])
-                gaps = np.diff(stamps) if len(stamps) > 1 else np.array([0.0])
-                fps = s3["camera"].get("framerate")
-                s3.update(sweep_mm=[round(sweep.start, 5), round(sweep.end, 5)], sweep_planned_s=round(sweep.duration, 4),
-                          frames=len(records),
-                          real_fps=round((len(stamps) - 1) / (stamps[-1] - stamps[0]), 2) if len(stamps) > 1 else 0,
-                          largest_gap_ms=round(float(gaps.max()) * 1000, 2),
-                          expected_frames=int(sweep.duration * fps) if isinstance(fps, float) else None)
-                s3["frames_missed"] = (max(0, s3["expected_frames"] - len(records))
-                                       if s3["expected_frames"] is not None else None)
-                log["run"]["swept"].append(well)
-                w["result"] = "swept"
-                print(f"Well {well}: swept {sweep_start:.3f} -> {sweep_end:.3f} mm, {len(records)} frames, "
-                      f"{s3['real_fps']} fps, largest gap {s3['largest_gap_ms']} ms")
-
+            if _sweep_well(run, well, rois[well], sweep_start, sweep_end, move_xy=True):
                 sweep_start, sweep_end = sweep_end, sweep_start   # next well sweeps the other way
-            except Exception as e:
-                _log_error(log, f"Step 3, well {well}", e)
-                log["run"]["skipped"][str(well)] = f"error in step 3: {e!r}"
-                w["result"] = "skipped: error in step 3"
-            s3["total_s"] = _since(t_well)
-            if "total_s" in w.get("step2", {}):
-                # Without the one-time pixel format change, so it isn't counted for every projected well
-                w["step2_plus_step3_s"] = round(w["step2"]["total_s"] + s3["total_s"]
-                                                - s3.get("pixel_format_change_s", 0), 4)
+            w = run.well_log(well)
+            # The pixel format changes only once in this approach, so it isn't counted per well
+            w["step2_plus_step3_s"] = round(w["step2"]["total_s"] + w["step3"]["total_s"]
+                                            - w["step3"].get("pixel_format_change_s", 0), 4)
+            if "pixel_format_change_s" in w["step3"]:
+                run.times["pixel_format_to_sweep_s"] = w["step3"]["pixel_format_change_s"]
 
-        # Back to 8 bits after the sweeps
-        t = perf_counter()
-        if camera.pixel_format != DETECTION_PIXEL_FORMAT:
-            camera.pixel_format = DETECTION_PIXEL_FORMAT
-            times["pixel_format_back_s"] = _since(t)
-        times["step3_total_s"] = _since(t_step3)
-        times["first_to_last_move_s"] = _since(t_first_move)
+        # Back to 8 bits and full sensor after the sweeps
+        run.times["camera_back_to_detection_s"] = _camera_to_detection(run)
+        run.times["step3_total_s"] = _since(t_step3)
+        run.times["first_to_last_move_s"] = _since(run.t_first_move)
 
     except Exception as e:
         # Anything outside a well (camera, motors, settings): logged, then the routine stops
-        _log_error(log, "routine", e)
+        _log_error(run.log, "routine", e)
         raise
-
     finally:
-        try:
-            if original_xy is not None:
-                x_motor.set_max_speed(original_xy[0])
-                y_motor.set_max_speed(original_xy[1])
-                x_motor.set_acceleration(original_xy[2])
-                y_motor.set_acceleration(original_xy[3])
-            if camera.pixel_format != DETECTION_PIXEL_FORMAT:
-                camera.pixel_format = DETECTION_PIXEL_FORMAT
-            camera.ROI = FULL_ROI
-            camera.stop_stream()
-        except Exception as e:
-            _log_error(log, "restoring motors and camera", e)
+        _finish(run)
+    return run.run_dir
 
-        try:
-            # Time of the moves and captures, without the saving tail
-            times["routine_s"] = _since(t0)
-            t = perf_counter()
-            failed_saves = wait_for_saves()
-            times["waiting_for_saves_s"] = _since(t)
-            log["run"]["failed_saves"] = failed_saves
-
-            # ------------------------------------------------------------------
-            # Steps 4 and 5: keep the frames where the focus moves, pick the slices
-            # ------------------------------------------------------------------
-            print("\nSteps 4 and 5: filtering and slices")
-            t = perf_counter()
-            for well, (sweep, records) in sweeps.items():
-                w = log["wells"][str(well)]
-                w["step3"]["frames_not_saved"] = sum(not p.exists() for _, p in records)
-                t_well = perf_counter()
-                try:
-                    w["filter"] = _filter_and_pick_slices(run_dir / f"Well_{well}", sweep, records, log_dir)
-                except Exception as e:
-                    _log_error(log, f"Steps 4 and 5, well {well}", e)
-                    w["filter"] = {"error": repr(e)}
-                    w["result"] = "swept, but filtering failed"
-                w["filter"]["total_s"] = _since(t_well)
-            times["filter_and_slices_s"] = _since(t)
-            times["total_s"] = _since(t0)
-
-            print(f"Routine finished in {times['routine_s']:.2f} s ({times['total_s']:.2f} s including saving "
-                  f"and filtering), results in {run_dir}")
-
-            # Projection to a full dish: each well missing from this run (e.g. out of travel) is
-            # counted at the average time of the wells that were swept
-            missing = FULL_CAPACITY_WELLS - len(order)
-            per_well = [log["wells"][str(well)]["step2_plus_step3_s"] for well in log["run"]["swept"]
-                        if "step2_plus_step3_s" in log["wells"][str(well)]]
-            per_well_filter = [log["wells"][str(well)]["filter"]["total_s"] for well in sweeps]
-            if per_well:
-                average = float(np.mean(per_well))
-                average_filter = float(np.mean(per_well_filter)) if per_well_filter else 0.0
-                times["average_per_well_s"] = round(average, 4)
-                times["average_filter_per_well_s"] = round(average_filter, 4)
-                times["wells_missing_to_full"] = missing
-                times[f"routine_projected_{FULL_CAPACITY_WELLS}_wells_s"] = round(
-                    times["routine_s"] + missing * average, 2)
-                times[f"total_projected_{FULL_CAPACITY_WELLS}_wells_s"] = round(
-                    times["total_s"] + missing * (average + average_filter), 2)
-                print(f"Projected to {FULL_CAPACITY_WELLS} wells ({missing} missing x {average:.2f} s per well): "
-                      f"{times[f'routine_projected_{FULL_CAPACITY_WELLS}_wells_s']:.2f} s "
-                      f"({times[f'total_projected_{FULL_CAPACITY_WELLS}_wells_s']:.2f} s including saving and filtering)")
-        except Exception as e:
-            _log_error(log, "saving, filtering and slices", e)
-        finally:
-            # Summary files, then console back to normal
-            log["run"]["finished"] = datetime.now().isoformat(timespec="seconds")
-            log["run"]["disk_free_gb_after"] = _free_gb(SAVE_DIR)
-            try:
-                (log_dir / "summary.json").write_text(json.dumps(log, indent=2, default=_to_json), encoding="utf-8")
-                _write_summary_txt(log_dir / "summary.txt", log)
-            except Exception as e:
-                _log_error(log, "writing the summary", e)
-            sys.stdout, sys.stderr = original_stdout, original_stderr
-            console_file.close()
-    return run_dir
-
-def test_sweep_one_cycle(
-        culture: C_Culture,
-        focus_position: float = None,
-        distance: float = None,
-        templates_path: str = None,
-        velocity_for_xy: float = None,
-        acceleration_for_xy: float = None,
-        velocity_for_z: float = None,
-        acceleration_for_z: float = None
-        ):
+def test_sweep_one_cycle(culture: C_Culture, specified_wells: list[int] = None):
     """
-    For each well: move there at the focus position, detect the oocyte on a full-sensor
-    frame, set the ROI around it, move to z_up, sweep to z_down while a thread captures
-    the frames, then go back to the focus position (full ROI) and move to the next well.
-    templates_path is not used anymore (detection is CellDetection.py); it stays so the UI's call works.
+    Full routine, one cycle over the dish: everything is done well by well. Settings are at the top of this file.
+      Step 1  Autofocus: find the specimen in the first well and focus on it -> base focus (as in two cycles).
+      Then in every specified well, in OPTIMIZED_ORDER:
+        Detection  XY to the well, find the specimen at SEARCH_OFFSETS around the base focus (full sensor, 8 bits).
+        Sweep      ROI on the specimen, SWEEP_PIXEL_FORMAT, Z up to base focus + SWEEP_DISTANCE, start
+                   capturing, Z down to base focus - SWEEP_DISTANCE, stop capturing.
+        Back       Camera to full sensor and 8 bits, Z back to the base focus, next well.
+      Steps 4 and 5 (filter and slices) run at the end, as in two cycles.
+    A well where the specimen isn't found at any Z tried, or where something fails, is skipped
+    and the routine goes on. Everything is logged in Run_x/Log, in the same format as two cycles
+    (step2 = detection, step3 = sweep, step2_plus_step3_s = the whole well, including going back).
+    specified_wells: well numbers (1-12) with a specimen. None = SPECIFIED_WELLS.
+    Returns the run folder.
     """
-
-    # Initialize variables
-    if focus_position is None:
-        focus_position = 12.06
-    if distance is None:
-        distance = 0.3
-    if velocity_for_z is None:
-        velocity_for_z = 0.15
-    if acceleration_for_z is None:
-        acceleration_for_z = 1
-
-    # Get ups and downs
-    z_up = focus_position + distance
-    z_down = focus_position - distance
-
-    # Full sensor ROI, used for the detection
-    full_roi = [SENSOR_WIDTH, SENSOR_HEIGHT, 0, 0]
-
-    # Mapping of optimized movement vs real numbering
-    optimized_order = [5, 9, 11, 8, 4, 1, 0, 3, 7, 10, 6, 2]
-
-    # Calibrate well positions with current position
-    culture.dish.calibrate_wells([culture.x_motor.get_position(), culture.y_motor.get_position()])
-
-    # If vel settings were given, set them
-    if velocity_for_xy is not None:
-        original_speed_x = culture.x_motor.get_max_speed()
-        original_speed_y = culture.y_motor.get_max_speed()
-        culture.x_motor.set_max_speed(velocity_for_xy)
-        culture.y_motor.set_max_speed(velocity_for_xy)
-    if acceleration_for_xy is not None:
-        original_accel_x = culture.x_motor.get_acceleration()
-        original_accel_y = culture.y_motor.get_acceleration()
-        culture.x_motor.set_acceleration(acceleration_for_xy)
-        culture.y_motor.set_acceleration(acceleration_for_xy)
-
-    # Save the original z velocity and acceleration: they are used for the moves between
-    # focus and z_up, and restored at the end. The sweep values are only used for the sweep.
-    original_speed_z = culture.z_motor.get_max_speed()
-    original_accel_z = culture.z_motor.get_acceleration()
-
-    # Start stream if not already streamed
-    if not culture.camera.is_streaming:
-        culture.camera.show_stream()
-
-    # One folder per run (named with the date and time it started), with one subfolder per well inside
-    run_dir = SAVE_DIR / f"Run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-
-    # Start time
-    t0 = perf_counter()
-
+    run = _Run(culture, specified_wells, "single-pass: detection and sweep together, well by well")
     try:
-        # Make sure the detection starts with the full sensor
-        culture.camera.ROI = full_roi
+        _prepare(run)
+        base_focus = _step1_autofocus(run)
+        z_up, z_down = base_focus + SWEEP_DISTANCE, base_focus - SWEEP_DISTANCE
 
-        for index in optimized_order:
+        print("\nWell by well: detection, sweep, back to the base focus")
+        t_wells = perf_counter()
+        for well in run.order:
+            t_well = perf_counter()
+            w = run.well_log(well)
 
-            # 1. Move to the focus position and to the well at the same time
-            culture.z_motor.move_absolute(focus_position)
-            culture.move_xy_to(culture.dish.well[index])
-            sleep(0.75)  # let the stage settle and the full-sensor frames arrive
+            # Detection (the XY move to the well is in here)
+            roi = _locate_specimen(run, well, base_focus)
 
-            # 2. Detect the oocyte on a full-sensor frame; skip the well if there's none
-            confidence, roi, _ = _find_specimen(culture.camera)
-            if confidence < DETECTION_CONFIDENCE:
-                print(f"Well {index + 1}: confidence {confidence:.2f} below {DETECTION_CONFIDENCE}, skipping")
-                continue
-
-            # 3. The ROI around the detected oocyte: [width, height, x offset, y offset]
-            print(f"Well {index + 1}: specimen found, confidence {confidence:.2f}, ROI {roi}")
-
-            try:
-                culture.camera.ROI = roi
-
-                # 4. Move to the up position (normal z speed) while the new ROI starts streaming
-                culture.z_motor.move_absolute(z_up)
-                sleep(0.5)
-
-                # 5. Start the thread that captures the frames, one folder per well inside this run's folder
-                well_dir = run_dir / f"Well_{index + 1}"
-                capture_thread, stop_event, _ = start_capture_of_frames(culture.camera, culture.camera.framerate, well_dir)
-
+            # Sweep, then camera back to detection and Z back to the base focus for the next well
+            if roi is not None:
+                _sweep_well(run, well, roi, z_up, z_down, move_xy=False)
                 try:
-                    # Sweep from z_up to z_down with the sweep velocity and acceleration
-                    culture.z_motor.set_max_speed(velocity_for_z)
-                    culture.z_motor.set_acceleration(acceleration_for_z)
-                    culture.z_motor.move_absolute(z_down)
-                finally:
-                    # Stop the capturing of frames, even if the sweep fails (otherwise the capture
-                    # thread would run forever). join() returns right away: saving is in the background
-                    stop_event.set()
-                    capture_thread.join()
-                    culture.z_motor.set_max_speed(original_speed_z)
-                    culture.z_motor.set_acceleration(original_accel_z)
+                    w["step3"]["camera_back_s"] = _camera_to_detection(run)
+                    t = perf_counter()
+                    run.z_motor.move_absolute(base_focus, velocity=Z_TRAVEL_VELOCITY,
+                                              acceleration=Z_TRAVEL_ACCELERATION)
+                    w["step3"]["z_to_base_s"] = _since(t)
+                except Exception as e:
+                    _log_error(run.log, f"Going back to detection after well {well}", e)
+            w["step2_plus_step3_s"] = _since(t_well)
+            print(f"Well {well}: {w['step2_plus_step3_s']:.2f} s")
 
-            finally:
-                # 6. Back to the full sensor for the detection in the next well
-                #    (the move to the focus position happens at the start of the next iteration)
-                culture.camera.ROI = full_roi
+        run.times["wells_total_s"] = _since(t_wells)
+        run.times["first_to_last_move_s"] = _since(run.t_first_move)
 
-        # Leave z at the focus position when done
-        culture.z_motor.move_absolute(focus_position)
-
+    except Exception as e:
+        # Anything outside a well (camera, motors, settings): logged, then the routine stops
+        _log_error(run.log, "routine", e)
+        raise
     finally:
-        if velocity_for_xy is not None:
-            culture.x_motor.set_max_speed(original_speed_x)
-            culture.y_motor.set_max_speed(original_speed_y)
-        if acceleration_for_xy is not None:
-            culture.x_motor.set_acceleration(original_accel_x)
-            culture.y_motor.set_acceleration(original_accel_y)
-        culture.z_motor.set_max_speed(original_speed_z)
-        culture.z_motor.set_acceleration(original_accel_z)
-        culture.camera.stop_stream()
-
-    # Time of the routine itself (all the moves and captures), without the saving tail
-    routine_time = perf_counter() - t0
-
-    # Wait for the frames still being saved in the background before reporting
-    failed_saves = wait_for_saves()
-    total_time = perf_counter() - t0
-
-    # Log time in a txt file inside this run's folder
-    minutes, seconds = divmod(routine_time, 60)
-    run_dir.mkdir(parents=True, exist_ok=True)  # in case no well was swept and the folder doesn't exist yet
-    with open(run_dir / "routine_time.txt", "w", encoding="utf-8") as file:
-        file.write(f"Elapsed time: {routine_time:.2f} s ({int(minutes)} min {seconds:.2f} s)\n")
-        file.write(f"Elapsed time including the last saves: {total_time:.2f} s\n")
-        file.write(f"Frames that failed to save: {failed_saves}\n")
-    print(f"Routine finished in {routine_time:.2f} s ({total_time:.2f} s including the last saves), "
-          f"saved in {run_dir / 'routine_time.txt'}")
-
+        _finish(run)
+    return run.run_dir
 
 
 # Only runs when this file is executed directly, not when it's imported (e.g. by Culture_UI.py)
