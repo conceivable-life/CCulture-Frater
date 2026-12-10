@@ -56,7 +56,7 @@ AUTOFOCUS_ACCELERATION = 1.0                    # mm/s^2
 AUTOFOCUS_METRIC = "laplacian"                  # focus score: "laplacian" (variance) or "tenengrad"
 
 # Steps 1 and 2: specimen detection (CellDetection.py: strongest cell-sized patch of contrast)
-DETECTION_CONFIDENCE = 4.0      # detection confidence below this = no specimen, the well is skipped;
+DETECTION_CONFIDENCE = 5.5      # detection confidence below this = no specimen, the well is skipped;
                                 # cell size and debris filter are set at the top of CellDetection.py
 ROI_SIZE = 450                  # px, square camera ROI centered on the detected specimen
 DETECTION_PIXEL_FORMAT = PixelFormat.Mono8  # format of every frame outside the sweeps (detection, autofocus)
@@ -957,10 +957,14 @@ def test_sweep_two_cycles(culture: C_Culture, specified_wells: list[int] = None)
     specified_wells: well numbers (1-12) with a specimen. None = SPECIFIED_WELLS.
     Returns the run folder.
     """
+
     run = _Run(culture, specified_wells, "two-pass: detection in every well first, then the sweep in every well")
+    # culture.move_xy_to(culture.dish.well[run.order[0]])
     try:
         _prepare(run)
         base_focus = _step1_autofocus(run)
+        base_focus = FOCUS_POSITION
+        culture.z_motor.move_absolute(base_focus)
 
         # Step 2: find the specimen in every specified well
         print("\nStep 2: specimen location")
@@ -1021,6 +1025,8 @@ def test_sweep_one_cycle(culture: C_Culture, specified_wells: list[int] = None):
     try:
         _prepare(run)
         base_focus = _step1_autofocus(run)
+        base_focus = FOCUS_POSITION
+        culture.z_motor.move_absolute(base_focus)
         z_up, z_down = base_focus + SWEEP_DISTANCE, base_focus - SWEEP_DISTANCE
 
         print("\nWell by well: detection, sweep, back to the base focus")
@@ -1062,4 +1068,4 @@ def test_sweep_one_cycle(culture: C_Culture, specified_wells: list[int] = None):
 if __name__ == "__main__":
     culture = C_Culture()
     input("Press enter to begin")
-    test_sweep_two_cycles(culture)
+    test_sweep_one_cycle(culture)
