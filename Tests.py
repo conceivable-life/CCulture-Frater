@@ -5,16 +5,27 @@ Settings (camera id, motor serial numbers, host) come from config.json.
 Run it with the cculture conda env:
     python Tests.py
 """
-from AlviumCamera import CameraAlvium
-from ZaberMotors import LinearZaber, ZaberController
+from __future__ import annotations
+
+# The device drivers (vmbpy, zaber) aren't installed in sam2_env, so sam_segmentation can still run there.
+try:
+    from AlviumCamera import CameraAlvium
+    from ZaberMotors import LinearZaber, ZaberController
+except ImportError as error:
+    print(f"Device tests unavailable ({error}).")
 
 from pathlib import Path
 from time import sleep
 import json
 
+import cv2
+from ultralytics import SAM
+
 
 CONFIG_PATH = Path(__file__).with_name("config.json")
 IMAGES_DIR = Path(r"C:\Users\rober\Downloads\CultureImgs")
+OOCYTES_DIR = Path(r"C:\Users\rober\Pictures\Oocytes")
+SAM_SUFFIX = "_sam"  # Saved segmentations are named <image>_sam.png and skipped as inputs.
 
 # Positions (mm) each motor moves to in test_zaber_movement. Edit these.
 TARGET_X = 48
@@ -193,9 +204,45 @@ def test_image_bit_depth(images_dir: Path = IMAGES_DIR):
         if r["png_bits"] == 16 and r["max"] < 2 ** 12:
             print("  -> values stay under 4096: raw 12-bit, not scaled to 16 bits.")
 
+def sam_segmentation(folder: Path = OOCYTES_DIR, model_name: str = "sam2_s.pt", show: bool = True):
+    """
+    Runs SAM2 in "segment everything" mode (no points, boxes or labels) on every PNG in folder,
+    using the model file in the same folder. Shows each result in a window (any key = next,
+    Esc = stop showing) and saves it next to the original as <name>_sam.png.
+
+    Needs ultralytics, so run it with the sam2_env conda env:
+        C:\\Users\\rober\\miniconda3\\envs\\sam2_env\\python.exe Tests.py
+    """
+
+    model = SAM(str(folder / model_name))
+    images = sorted(p for p in folder.glob("*.png") if not p.stem.endswith(SAM_SUFFIX))
+    print(f"Segmenting {len(images)} images in {folder} with {model_name}")
+
+    for path in images:
+        result = model(str(path), verbose=False)[0]  # No prompts -> automatic mask generation.
+        count = 0 if result.masks is None else len(result.masks)
+        overlay = result.plot(labels=False, boxes=False)  # BGR image with colored masks.
+        out_path = path.with_name(f"{path.stem}{SAM_SUFFIX}.png")
+        cv2.imwrite(str(out_path), overlay)
+        print(f"{path.name}: {count} masks -> {out_path.name}")
+
+        if show:
+            cv2.imshow(path.name, overlay)
+            # Wait for a key, or for the window to be closed with its X button (which counts as "next").
+            key = -1
+            while key == -1 and cv2.getWindowProperty(path.name, cv2.WND_PROP_VISIBLE) >= 1:
+                key = cv2.waitKey(100)
+            if cv2.getWindowProperty(path.name, cv2.WND_PROP_VISIBLE) >= 1:
+                cv2.destroyWindow(path.name)
+            if key == 27:  # Esc: keep saving but stop opening windows.
+                show = False
+    cv2.destroyAllWindows()
+
+
 # Only runs when this file is executed directly. Comment out the tests you don't want.
 if __name__ == "__main__":
-    test_image_bit_depth()
+    sam_segmentation()
+    # test_image_bit_depth()
     # input("Press enter to test camera")
     # test_camera()
     # input("Press enter to print zaber positions")
