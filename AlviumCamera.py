@@ -9,6 +9,11 @@ from typing import Callable
 from pathlib import Path
 from vmbpy import VmbSystem, VmbCameraError, VmbFeatureError, VmbFrameError, FrameStatus
 from vmbpy import PixelFormat, Camera as VmbCamera, Frame as VmbFrame, Stream as VmbStream
+
+# The camera refuses horizontal and vertical binning too far apart (e.g. 4 x 1), so binning is changed one
+# feature at a time along these (horizontal, vertical) states: forward 1 -> 4, backward 4 -> 1.
+# Patch for 1 <-> 4 only: any other binning is set directly (both features at once).
+BINNING_PATH = [(1, 1), (2, 1), (2, 3), (4, 3), (4, 4)]
 from vmbpy import COLOR_PIXEL_FORMATS, MONO_PIXEL_FORMATS, intersect_pixel_formats, FeatureTypes
 
 
@@ -331,9 +336,12 @@ class CameraAlvium():
                             self._frame_handler.recording_queue.get_nowait()
                         except Exception: 
                             break
-                    result = function(self, *args, **kwargs)
-                    self.__camera.start_streaming(handler=self._frame_handler, buffer_count=10)
-                    return result
+                    try:
+                        return function(self, *args, **kwargs)
+                    finally:
+                        # Restart even if the change failed (e.g. a value out of range), else the camera
+                        # stays stopped and every frame after this is missing
+                        self.__camera.start_streaming(handler=self._frame_handler, buffer_count=10)
                 except VmbCameraError as vmb_error:
                     print(f"Error trying to change feature: {vmb_error}")
                     raise
@@ -404,8 +412,7 @@ class CameraAlvium():
         print("  [2/6] Binning...")
         try:
             if binning is not None:
-                self.__camera.BinningHorizontal.set(binning)
-                self.__camera.BinningVertical.set(binning)
+                self._change_binning(binning)
                 print(f"OK → {binning}×{binning}")
         except (AttributeError, VmbFeatureError) as e:
             print(f"Error setting Binning: {e}")
@@ -837,6 +844,55 @@ class CameraAlvium():
         """Pixel binning, same on both axes: 1 = full resolution, 4 = every 4 x 4 pixels read as one."""
         return int(self.__camera.get_feature_by_name("BinningHorizontal").get())
 
+    @staticmethod
+    def _align(value: int, feat) -> int:
+        """Rounds value down to a multiple of the feature's increment."""
+        try:
+            inc = max(int(feat.get_increment()), 1)
+        except Exception:
+            inc = 8
+        return (int(value) // inc) * inc
+
+    def _change_binning(self, binning: int) -> None:
+        """
+        Sets both binnings to binning (camera already open). Order:
+          1. offsets to 0 (the maximum width / height is the sensor minus the offset)
+          2. width / height shrunk to what fits at the new binning (else the binning change is refused)
+          3. binning: between 1 and 4, one feature at a time along BINNING_PATH (the camera refuses
+             horizontal and vertical too far apart); anything else, both set directly
+        """
+        feature = self.__camera.get_feature_by_name
+        width, height = feature("Width"), feature("Height")
+        binning_h, binning_v = feature("BinningHorizontal"), feature("BinningVertical")
+        current = (int(binning_h.get()), int(binning_v.get()))
+
+        # 1. Offsets to 0
+        feature("OffsetX").set(0)
+        feature("OffsetY").set(0)
+
+        # 2. Size that fits at the new binning (sensor = max size now x current binning of that axis)
+        sensor_w = width.get_range()[1] * current[0]
+        sensor_h = height.get_range()[1] * current[1]
+        width.set(self._align(min(width.get(), sensor_w // binning), width))
+        height.set(self._align(min(height.get(), sensor_h // binning), height))
+
+        # 3. Binning
+        target = (binning, binning)
+        if current == target:
+            return
+        if current not in BINNING_PATH or target not in BINNING_PATH:
+            print(f"Binning {current} -> {target} isn't on BINNING_PATH, set directly")
+            binning_h.set(binning)
+            binning_v.set(binning)
+            return
+        i, j = BINNING_PATH.index(current), BINNING_PATH.index(target)
+        states = BINNING_PATH[i + 1:j + 1] if j > i else BINNING_PATH[j:i][::-1]
+        for h, v in states:                 # each state differs from the one before in one feature only
+            if h != int(binning_h.get()):
+                binning_h.set(h)
+            if v != int(binning_v.get()):
+                binning_v.set(v)
+
     @execute_in_system
     @feature_handler
     def set_binning_and_roi(self, binning: int, roi: list[int]) -> list[int]:
@@ -847,37 +903,17 @@ class CameraAlvium():
         its increments). The camera's size limits depend on the offsets and the binning, so the order is:
           1. offsets to 0
           2. width / height shrunk to what fits at the new binning (else the binning change is refused)
-          3. binning
+          3. binning, step by step between 1 and 4 (see _change_binning)
           4. width / height (limits read now, at the new binning)
           5. offsets (limits read now, for the new size)
         """
         feature = self.__camera.get_feature_by_name
         width, height = feature("Width"), feature("Height")
         offset_x, offset_y = feature("OffsetX"), feature("OffsetY")
-        binning_h, binning_v = feature("BinningHorizontal"), feature("BinningVertical")
+        align = self._align
 
-        def align(value: int, feat) -> int:
-            """Rounds value down to a multiple of the feature's increment."""
-            try:
-                inc = max(int(feat.get_increment()), 1)
-            except Exception:
-                inc = 8
-            return (int(value) // inc) * inc
-
-        # 1. Offsets to 0: the maximum width / height is the sensor minus the offset
-        offset_x.set(0)
-        offset_y.set(0)
-
-        # 2. Shrink the size so it fits at the new binning (sensor = max size now x current binning)
-        current = int(binning_h.get())
-        sensor_w = width.get_range()[1] * current
-        sensor_h = height.get_range()[1] * current
-        width.set(align(min(width.get(), sensor_w // binning), width))
-        height.set(align(min(height.get(), sensor_h // binning), height))
-
-        # 3. Binning
-        binning_h.set(binning)
-        binning_v.set(binning)
+        # 1-3. Offsets to 0, size shrunk to fit, binning (step by step, see _change_binning)
+        self._change_binning(binning)
 
         # 4. Size, within the new binning's limits
         width.set(align(min(roi[0], width.get_range()[1]), width))
