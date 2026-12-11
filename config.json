@@ -8,7 +8,7 @@
         "gain": 0
     },
     "backward_camera": {
-        "cam_id": "",
+        "cam_id": "DEV_000A471C1C32",
         "timeout": 10000,
         "binning": 4,
         "roi": [1128, 1128, 0, 0],
