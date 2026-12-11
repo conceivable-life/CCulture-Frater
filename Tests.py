@@ -144,6 +144,108 @@ def test_autofocus(distance: float = 0.2):
         controller.close()
     print("Autofocus test done")
 
+# Every camera feature that can limit which binning is allowed (missing ones are shown as n/a)
+BINNING_FEATURES = ("BinningSelector", "BinningHorizontalMode", "BinningVerticalMode", "BinningHorizontal",
+                    "BinningVertical", "DecimationHorizontal", "DecimationVertical", "Width", "Height", "OffsetX",
+                    "OffsetY", "WidthMax", "HeightMax", "SensorWidth", "SensorHeight", "PixelFormat",
+                    "AcquisitionFrameRateEnable", "AcquisitionFrameRate", "ExposureTime",
+                    "DeviceLinkThroughputLimitMode", "DeviceLinkThroughputLimit")
+
+def test_binning(camera_name: str = "frontal_camera"):
+    """
+    Finds out why the camera refuses binning 1 (error "1 is not within [2, 8]" when the routine sets the ROI).
+    Puts the camera at binning 4, full FOV (as for detection), prints every feature that can limit the
+    binning, then changes ONE thing at a time and prints the BinningHorizontal range after each: the change
+    after which binning 1 is allowed is the cause. Ends with the routine's real switch, streaming and not.
+    Copy the whole output.
+    """
+    import Routine as R
+    from vmbpy import VmbSystem
+
+    config = _load_config()
+    camera = CameraAlvium(**config[camera_name])
+    cam = camera._CameraAlvium__camera          # the vmbpy camera inside CameraAlvium
+
+    def show_features():
+        for name in BINNING_FEATURES:
+            try:
+                feat = cam.get_feature_by_name(name)
+                value = feat.get()
+            except Exception:
+                print(f"  {name:<32}n/a")
+                continue
+            extra = ""
+            try:
+                extra = f"range {feat.get_range()}"
+            except Exception:
+                try:
+                    extra = f"options {[str(e) for e in feat.get_available_entries()]}"
+                except Exception:
+                    pass
+            try:
+                extra += "" if feat.is_writeable() else "  (not writable now)"
+            except Exception:
+                pass
+            print(f"  {name:<32}{str(value):<22}{extra}")
+
+    def binning_range(after: str):
+        try:
+            low, high = cam.get_feature_by_name("BinningHorizontal").get_range()
+            print(f"After {after}: BinningHorizontal range [{low}, {high}]"
+                  + ("   <-- binning 1 allowed" if low <= 1 else ""))
+        except Exception as e:
+            print(f"After {after}: can't read the binning range ({e!r})")
+
+    def try_change(after: str, change):
+        try:
+            change()
+        except Exception as e:
+            print(f"After {after}: the change itself failed ({e!r})")
+            return
+        binning_range(after)
+
+    with VmbSystem.get_instance(), cam:
+        print(f"\n=== {camera_name}: binning 4, full FOV (as for detection)")
+        camera.set_binning_and_roi(R.DETECTION_BINNING, R.FULL_ROI)
+        show_features()
+        binning_range("the detection setup")
+
+        print("\n=== One change at a time (they add up)")
+        feature = cam.get_feature_by_name
+        try_change("frame rate limit off (AcquisitionFrameRateEnable = False)",
+                   lambda: feature("AcquisitionFrameRateEnable").set(False))
+        try_change("throughput limit off", lambda: feature("DeviceLinkThroughputLimitMode").set("Off"))
+        try_change("size 456 x 456", lambda: (feature("Width").set(456), feature("Height").set(456)))
+        try_change("exposure 1000 us", lambda: feature("ExposureTime").set(1000.0))
+        try:
+            entries = [str(e) for e in feature("BinningSelector").get_available_entries()]
+        except Exception:
+            entries = []
+        for entry in entries:
+            try_change(f"BinningSelector = {entry}", lambda entry=entry: feature("BinningSelector").set(entry))
+        for mode in ("Average", "Sum"):
+            try_change(f"BinningHorizontalMode = {mode}", lambda mode=mode: feature("BinningHorizontalMode").set(mode))
+        print("\nFeatures now:")
+        show_features()
+
+    # The routine's real switch, from a fresh camera (config.json settings), not streaming then streaming
+    camera = CameraAlvium(**config[camera_name])
+    roi = [R.ROI_SIZE + 6, R.ROI_SIZE + 6, 2032, 2032]
+    for streaming in (False, True):
+        print(f"\n=== Routine switch, {'streaming' if streaming else 'not streaming'}: binning 4 full FOV -> binning 1 ROI {roi}")
+        try:
+            if streaming:
+                camera.start_streaming()
+            print("  binning 4:", camera.set_binning_and_roi(R.DETECTION_BINNING, R.FULL_ROI))
+            print("  binning 1:", camera.set_binning_and_roi(R.SWEEP_BINNING, roi), "<-- worked")
+            print("  binning 4:", camera.set_binning_and_roi(R.DETECTION_BINNING, R.FULL_ROI))
+        except Exception as e:
+            print(f"  failed: {e!r}")
+        finally:
+            if streaming:
+                camera.stop_stream()
+
+
 def _png_header(path: Path) -> tuple[int, int, int, int]:
     """Reads width, height, bit depth and color type straight from the PNG IHDR chunk."""
     with open(path, "rb") as file:
@@ -436,6 +538,7 @@ def bin_dataset(src_dir: Path = DATASET_FULL_RES, dst_dir: Path = DATASET_BINNED
 
 if __name__ == "__main__":
     sam_segmentation()
+    # test_binning()
     # test_detection()
     # bin_dataset()
     # compare_resolutions()
