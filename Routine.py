@@ -47,7 +47,7 @@ Z_TRAVEL_VELOCITY = 50          # mm/s, every Z move that isn't a sweep
 Z_TRAVEL_ACCELERATION = 500     # mm/s^2, every Z move that isn't a sweep
 
 # Step 1: autofocus
-FOCUS_POSITION = 12.66                          # mm, default focus; used as the base if no specimen is found
+FOCUS_POSITION = 12.4                          # mm, default focus; used as the base if no specimen is found
 SEARCH_OFFSETS = [0, 0.15, -0.15, 0.30, -0.30]  # mm, Z offsets tried in this order until the specimen is found:
                                                 # from FOCUS_POSITION in step 1, from the base focus in step 2
 AUTOFOCUS_DISTANCE = 0.30                       # mm, the sweep goes from found Z + this to found Z - this
