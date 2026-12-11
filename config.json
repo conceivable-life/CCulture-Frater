@@ -1,9 +1,17 @@
 {
-    "camera": {
+    "frontal_camera": {
         "cam_id": "DEV_000A4739B29A",
         "timeout": 10000,
-        "binning": 1,
-        "roi": [4512, 4512, 0, 0],
+        "binning": 4,
+        "roi": [1128, 1128, 0, 0],
+        "exposure_time": 7500,
+        "gain": 0
+    },
+    "backward_camera": {
+        "cam_id": "",
+        "timeout": 10000,
+        "binning": 4,
+        "roi": [1128, 1128, 0, 0],
         "exposure_time": 7500,
         "gain": 0
     },

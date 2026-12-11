@@ -1,6 +1,6 @@
 from Culture_command import C_Culture
-import CellDetection
-from CellDetection import detect_cell, draw_detection, detection_steps_grid
+import SpecimenDetection
+from SpecimenDetection import locate_specimen, draw_detection, detection_steps_image
 from FocusSeeker import laplacian_variance
 import Routine as R
 
@@ -26,14 +26,15 @@ SPECIFIED_WELLS = [1, 2, 3, 4, 5, 7, 8, 9, 11, 12]
 Z_BASELINE = 12.66              # mm, Z where the ground truth is clicked and the tests start
 Z_STEP = 0.05                   # mm, Z tried: baseline, +step, -step, +2 step, -2 step, ... up to +/- Z_MAX_OFFSET
 Z_MAX_OFFSET = 0.35             # mm
-GT_BOX_SIZE = 340               # px, ground-truth box around the click; a detection is "on the cell"
+GT_BOX_SIZE = 340               # full-resolution px, ground-truth box around the click; a detection is "on the cell"
                                 # when its center falls inside this box
 SAVE_DIR = R.SAVE_DIR           # a ZTolerance_<date>_<time> folder is made here
 SAVE_RAW_FRAMES = True          # also save every full-sensor frame as PNG (~10 MB each), so the detection can be
-                                # re-run offline later with other CellDetection settings
+                                # re-run offline later with another detection method
 WINDOW_NAME = "Z tolerance"     # stream window where the ground truth is clicked
 DISPLAY_SIZE = 700              # px, width and height of that window (the frame is shrunk to it)
-# Detection threshold, ROI size, settle time and Z speeds are the routine's (top of Routine.py)
+# Detection threshold, ROI size, binning, settle time and Z speeds are the routine's (top of Routine.py).
+# Every coordinate saved is in full-resolution pixels, whatever the binning (as in the routine).
 
 
 # =====================================================================================
@@ -102,7 +103,7 @@ def _iou(a, b) -> float:
 
 def _focus_in_box(frame, box) -> float:
     """Sharpness (Laplacian variance) inside the ground-truth box: where the cell's real focus is."""
-    x, y, w, h = box
+    x, y, w, h = (v // R.DETECTION_BINNING for v in box)       # full-resolution px -> frame px
     crop = frame[max(0, y):y + h, max(0, x):x + w]
     if crop.ndim == 3:
         crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
@@ -119,17 +120,17 @@ def _outcome(above: bool, on_cell: bool) -> str:
         return "right spot, low score"  # rejected, but it was pointing at the cell
     return "not found"                  # rejected, and not the cell
 
-def _save_try_images(frame, steps, box, center, confidence, gt_box, label, well_dir: Path) -> None:
+def _save_try_images(frame, steps, detection, gt_box, label, well_dir: Path) -> None:
     """<label>_frame.jpg: detection (green/red) + ground truth (yellow); <label>_steps.jpg; raw frame (runs in the pool)."""
     annotated = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR) if frame.ndim == 2 else frame.copy()
-    x, y, w, h = gt_box
-    cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 255, 255), 12)
+    b = int(detection.binning)
+    x, y, w, h = (v // b for v in gt_box)                       # full-resolution px -> frame px
+    cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 255, 255), max(1, 12 // b))
     R._write_frame(well_dir / f"{label}_frame.jpg",
-                   draw_detection(annotated, box, center, confidence, label, R.DETECTION_CONFIDENCE, R.ROI_SIZE,
-                                  size=R.DETECTION_IMAGE_SIZE))
+                   draw_detection(annotated, detection.box_in_frame, detection.center_in_frame, detection.confidence,
+                                  label, detection.threshold, R.ROI_SIZE, size=R.DETECTION_IMAGE_SIZE, steps=steps))
     R._write_frame(well_dir / f"{label}_steps.jpg",
-                   detection_steps_grid(frame, steps, box, center, confidence, label,
-                                        R.DETECTION_CONFIDENCE, R.ROI_SIZE))
+                   detection_steps_image(frame, steps, detection, label, R.ROI_SIZE))
     if SAVE_RAW_FRAMES:
         R._write_frame(well_dir / f"{label}_raw.png", frame)
 
@@ -157,7 +158,8 @@ def _plot_well(path: Path, well: int, rows: list[dict], tolerance: dict) -> None
     z = np.array([r["z_mm"] for r in rows])
     conf = np.array([r["confidence"] for r in rows])
     on_cell = np.array([r["on_cell"] for r in rows])
-    above = conf >= R.DETECTION_CONFIDENCE
+    threshold = rows[0]["threshold"]
+    above = conf >= threshold
     focus = np.array([r["focus_in_gt_box"] for r in rows])
 
     fig = Figure(figsize=(9, 7))
@@ -165,8 +167,8 @@ def _plot_well(path: Path, well: int, rows: list[dict], tolerance: dict) -> None
 
     # Top: confidence, threshold, markers by outcome
     top.plot(z, conf, color="gray", lw=1, zorder=1)
-    top.axhline(R.DETECTION_CONFIDENCE, color="black", ls="--", lw=1, label=f"Threshold {R.DETECTION_CONFIDENCE}")
-    top.axhspan(R.DETECTION_CONFIDENCE, max(conf.max(), R.DETECTION_CONFIDENCE) * 1.1,
+    top.axhline(threshold, color="black", ls="--", lw=1, label=f"Threshold {threshold}")
+    top.axhspan(threshold, max(conf.max(), threshold) * 1.1,
                 color="tab:green", alpha=0.06)
     for mask, marker, color, face, label in (
             (above & on_cell, "o", "tab:green", "tab:green", "Found (on the cell)"),
@@ -216,7 +218,7 @@ def _plot_all(path: Path, results: dict, tolerances: dict) -> None:
         if wrong:
             left.scatter([r["offset_mm"] * 1000 for r in wrong], [r["confidence"] for r in wrong],
                          marker="X", s=60, color="tab:red", zorder=3)
-    left.axhline(R.DETECTION_CONFIDENCE, color="black", ls="--", lw=1)
+    left.axhline(next(iter(results.values()))[0]["threshold"], color="black", ls="--", lw=1)
     left.set_xlabel("Offset from baseline (µm)   (red X = accepted but not the cell)")
     left.set_ylabel("Detection confidence")
     left.grid(alpha=0.3)
@@ -257,7 +259,7 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
     Returns that folder.
     """
     wells = specified_wells or SPECIFIED_WELLS
-    camera, z_motor = culture.camera, culture.z_motor
+    camera, z_motor = culture.frontal_camera, culture.z_motor
     offsets = _z_offsets()
 
     out_dir = SAVE_DIR / f"ZTolerance_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
@@ -274,16 +276,16 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
 
     try:
         print(f"Folder: {out_dir}")
-        settings = {"CultureTest": R._settings(sys.modules[__name__]), "CellDetection": R._settings(CellDetection),
+        settings = {"CultureTest": R._settings(sys.modules[__name__]), "SpecimenDetection": R._settings(SpecimenDetection),
                     "Routine": {"DETECTION_CONFIDENCE": R.DETECTION_CONFIDENCE, "ROI_SIZE": R.ROI_SIZE,
                                 "SETTLE_TIME": R.SETTLE_TIME}, "offsets_mm": offsets}
         (out_dir / "settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
 
-        # 1. Stream at full sensor, 8 bits
+        # 1. Stream at full field of view (binned as in the routine), 8 bits
         camera.show_stream(WINDOW_NAME, DISPLAY_SIZE, DISPLAY_SIZE)
         if camera.pixel_format != PixelFormat.Mono8:
             camera.pixel_format = PixelFormat.Mono8
-        camera.ROI = R.FULL_ROI
+        R._camera_full_fov(camera)
         handler = _click_handler(WINDOW_NAME)
         width, height, offset_x, offset_y = camera.ROI
 
@@ -298,7 +300,10 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
             while not handler.click_happen():
                 sleep(0.05)
             click_x, click_y = handler.get_click_coordinates()
-            center = (int(round(click_x * width / DISPLAY_SIZE)), int(round(click_y * height / DISPLAY_SIZE)))
+            # window px -> frame px (binned) -> full-resolution px
+            scale_x = width / DISPLAY_SIZE * R.DETECTION_BINNING
+            scale_y = height / DISPLAY_SIZE * R.DETECTION_BINNING
+            center = (int(round(click_x * scale_x)), int(round(click_y * scale_y)))
             ground_truth[well] = {"click_window_px": [click_x, click_y], "center_px": list(center),
                                   "box_px": list(_gt_box(center)),
                                   "xy_mm": list(culture.dish.well[well - 1]), "z_mm": Z_BASELINE}
@@ -328,16 +333,15 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
                         print(f"  Try {number}, Z {z:.3f}: no frame received")
                         continue
                     steps = {}
-                    t = perf_counter()
-                    box, center, confidence = detect_cell(frame, steps)
-                    detect_ms = (perf_counter() - t) * 1000
+                    detection = locate_specimen(frame, steps, R.DETECTION_CONFIDENCE)
+                    box, center, confidence = detection.box, detection.center, detection.confidence   # sensor px
                     on_cell = (gt_box[0] <= center[0] <= gt_box[0] + gt_box[2]
                                and gt_box[1] <= center[1] <= gt_box[1] + gt_box[3])
-                    above = bool(confidence >= R.DETECTION_CONFIDENCE)
+                    above = detection.found
                     label = f"Well{well}_try{number:02d}_Z{z:.3f}"
                     row = {
                         "well": well, "try": number, "offset_mm": offset, "z_mm": z,
-                        "confidence": round(float(confidence), 3), "threshold": R.DETECTION_CONFIDENCE,
+                        "confidence": round(float(confidence), 3), "threshold": detection.threshold,
                         "above_threshold": above, "on_cell": on_cell, "outcome": _outcome(above, on_cell),
                         "success": above and on_cell,
                         "detected_center_px": list(center), "detected_box_px": list(box),
@@ -346,10 +350,12 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
                                                                 center[1] - gt["center_px"][1])), 1),
                         "iou_with_gt": round(_iou(box, gt_box), 3),
                         "focus_in_gt_box": round(_focus_in_box(frame, gt_box), 3),
-                        "detect_ms": round(detect_ms, 1), "images": f"Well_{well}/{label}_frame.jpg",
+                        "runner_up": round(detection.runner_up, 3), "margin": round(detection.margin, 2),
+                        "radius_px": round(detection.radius, 1),
+                        "detect_ms": round(detection.detect_ms, 1), "images": f"Well_{well}/{label}_frame.jpg",
                     }
                     rows.append(row)
-                    saves.append(pool.submit(_save_try_images, frame.copy(), steps, box, center, confidence,
+                    saves.append(pool.submit(_save_try_images, frame.copy(), steps, detection,
                                              gt_box, label, well_dir))
                     if writer is None:
                         writer = csv.DictWriter(csv_file, fieldnames=list(row))

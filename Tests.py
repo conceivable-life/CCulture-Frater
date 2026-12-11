@@ -1,5 +1,6 @@
 """
-Tests each device on its own: the camera, and the 3 Zaber motors.
+Tests each device on its own (the camera, the 3 Zaber motors), the specimen detection on folders
+of images (test_detection, compare_resolutions, bin_dataset), and SAM segmentation.
 Settings (camera id, motor serial numbers, host) come from config.json.
 
 Run it with the cculture conda env:
@@ -15,11 +16,14 @@ except ImportError as error:
     print(f"Device tests unavailable ({error}).")
 
 from pathlib import Path
-from time import sleep
+from time import sleep, perf_counter
 import json
+import re
 
 import cv2
-from ultralytics import SAM
+import numpy as np
+
+from SpecimenDetection import detect_specimen, draw_detection, to_full_res, FULL_RES, BINNED
 
 
 CONFIG_PATH = Path(__file__).with_name("config.json")
@@ -33,6 +37,15 @@ TARGET_Y = 17
 TARGET_Z = 15
 
 MOTOR_NAMES = ("zaber_x", "zaber_y", "zaber_z")
+
+# Specimen detection tests (test_detection, compare_resolutions, bin_dataset)
+TEST_FOLDER = Path(r"C:\Users\rober\Downloads\CultureImgs\Full ROI")
+DISPLAY_SIZE = 775              # size of the cv2 window in test_detection
+# AI dataset: full-resolution frames binned in software to look like camera-binned ones
+DATASET_FULL_RES = Path(r"C:\Users\rober\Downloads\Culture\AI Dataset\FullRes")
+DATASET_BINNED = Path(r"C:\Users\rober\Downloads\Culture\AI Dataset")
+BINNING_FACTOR = 4              # 4512 x 4512 -> 1128 x 1128
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
 
 
 def _load_config() -> dict:
@@ -51,10 +64,10 @@ def _connect_zabers(config: dict) -> tuple[ZaberController, dict[str, LinearZabe
         motors[name] = LinearZaber(axes[0], name=name)
     return controller, motors
 
-def test_camera(seconds: float = 5):
-    """Connects to the camera, shows the stream for a few seconds, then stops it."""
+def test_camera(seconds: float = 5, camera_name: str = "frontal_camera"):
+    """Connects to one camera ("frontal_camera" or "backward_camera"), shows the stream for a few seconds, then stops it."""
     config = _load_config()
-    camera = CameraAlvium(**config["camera"])
+    camera = CameraAlvium(**config[camera_name])
     camera.framerate = 5
     sleep(0.5)
     camera.show_stream()
@@ -89,7 +102,7 @@ def test_zaber_movement():
 
 def test_autofocus(distance: float = 0.2):
     """
-    Opens the camera stream and looks for the specimen where the stage is now (CellDetection,
+    Opens the camera stream and looks for the specimen where the stage is now (SpecimenDetection,
     settings from Routine.py). If found, sets the ROI on it and autofocuses from
     current Z - distance to current Z + distance. Closes the stream at the end.
     """
@@ -98,20 +111,21 @@ def test_autofocus(distance: float = 0.2):
     from AutofocusSystem import AutofocusSystem
 
     config = _load_config()
-    camera = CameraAlvium(**config["camera"])
+    camera = CameraAlvium(**config["frontal_camera"])
     controller, motors = _connect_zabers(config)
     z_motor = motors["zaber_z"]
     try:
         camera.show_stream()
+        R._camera_full_fov(camera)
         sleep(R.SETTLE_TIME)
 
-        confidence, roi, _ = R._find_specimen(camera)
-        if confidence < R.DETECTION_CONFIDENCE:
+        confidence, roi, details = R._find_specimen(camera)
+        if not details["passed"]:
             print(f"Specimen not found (confidence {confidence:.2f})")
             return
         print(f"Specimen found: confidence {confidence:.2f}, ROI {roi}")
 
-        camera.ROI = roi
+        R._camera_on_specimen(camera, roi)     # binning 1 (R.SWEEP_BINNING) on the specimen
         sleep(R.SETTLE_TIME)
         print(f"FPS: {camera.framerate}fps")
         current_z = z_motor.get_position()
@@ -125,7 +139,7 @@ def test_autofocus(distance: float = 0.2):
         sleep(4)
 
     finally:
-        camera.ROI = R.FULL_ROI
+        R._camera_full_fov(camera)             # back to the binned full field of view
         camera.stop_stream()
         controller.close()
     print("Autofocus test done")
@@ -214,6 +228,7 @@ def sam_segmentation(folder: Path = OOCYTES_DIR, model_name: str = "sam2_s.pt", 
         C:\\Users\\rober\\miniconda3\\envs\\sam2_env\\python.exe Tests.py
     """
 
+    from ultralytics import SAM     # only here: ultralytics is in sam2_env, not in cculture
     model = SAM(str(folder / model_name))
     images = sorted(p for p in folder.glob("*.png") if not p.stem.endswith(SAM_SUFFIX))
     print(f"Segmenting {len(images)} images in {folder} with {model_name}")
@@ -240,8 +255,190 @@ def sam_segmentation(folder: Path = OOCYTES_DIR, model_name: str = "sam2_s.pt", 
 
 
 # Only runs when this file is executed directly. Comment out the tests you don't want.
+
+# =====================================================================================
+# Specimen detection: the routine's method (SpecimenDetection.py) on folders of images.
+# To test a method of SpecimenDetTestMethods.py, change the import at the top of this file.
+# =====================================================================================
+
+def _natural_key(p: Path):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.name)]
+
+def _image_paths(folder: Path) -> list:
+    paths = sorted([p for p in Path(folder).iterdir()
+                    if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES], key=_natural_key)
+    if not paths:
+        raise FileNotFoundError(f"No images found in {folder}")
+    return paths
+
+def test_detection(path: Path = TEST_FOLDER, save_dir: str = None):
+    """
+    Runs detect_specimen on every image of the folder (full-res or binned), ONE image at a
+    time, and shows each result. Any key = next image, Esc or q = quit. If save_dir is
+    given, the annotated images are saved there instead of shown.
+    """
+    paths = _image_paths(path)
+    if save_dir is not None:
+        Path(save_dir).mkdir(parents=True, exist_ok=True)
+
+    for p in paths:
+        image = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+        steps = {}
+        start = perf_counter()
+        box, center, confidence = detect_specimen(image, steps)
+        elapsed = (perf_counter() - start) * 1000
+        cfg = steps["settings"]
+        found = confidence >= cfg.confidence_thresh
+        print(f"{p.name} [{cfg.name}]: center {center}, box {box}, confidence {confidence:.1f} "
+              f"(runner-up {steps['runner_up']:.1f}), {elapsed:.0f} ms"
+              f"{'' if found else '  -> NOT FOUND'}")
+
+        if save_dir is not None:
+            preview = draw_detection(image, box, center, confidence, p.stem, size=1500, steps=steps)
+            cv2.imwrite(str(Path(save_dir) / f"{p.stem}_specimen.jpg"), preview)
+            continue
+        cv2.imshow("Specimen detection",
+                   draw_detection(image, box, center, confidence, p.stem, size=DISPLAY_SIZE, steps=steps))
+        if cv2.waitKey(0) & 0xFF in (27, ord("q")):
+            break
+    cv2.destroyAllWindows()
+
+def compare_resolutions(full_res_dir: Path = DATASET_FULL_RES, binned_dir: Path = DATASET_BINNED,
+                        save_dir: str = None, ground_truth: dict = None, repeats: int = 3):
+    """
+    Runs the detection on the same frames at full resolution (FULL_RES settings) and binned
+    (BINNED settings); images are paired by file name. Everything is reported in sensor
+    pixels. Per image: both centers, how far apart they are, confidence, margin
+    (confidence / best rejected candidate: how close a distractor came) and time (best of
+    `repeats` runs, detection only, not counting reading the file).
+    ground_truth: optional {file stem: (x, y) sensor px} -> also the error of each.
+    save_dir: saves a zoom of both detections side by side for every image.
+    Returns the list of per-image result dicts.
+    """
+    binned_by_stem = {p.stem: p for p in _image_paths(binned_dir)}
+    pairs = [(p, binned_by_stem[p.stem]) for p in _image_paths(full_res_dir) if p.stem in binned_by_stem]
+    if not pairs:
+        raise FileNotFoundError(f"No file names in common between {full_res_dir} and {binned_dir}")
+    if save_dir is not None:
+        Path(save_dir).mkdir(parents=True, exist_ok=True)
+
+    def run(image, cfg):
+        times = []
+        for _ in range(max(1, repeats)):
+            steps = {}
+            t = perf_counter()
+            box, center, conf = detect_specimen(image, steps, cfg)
+            times.append((perf_counter() - t) * 1000)
+        found = conf >= cfg.confidence_thresh
+        margin = conf / max(steps["runner_up"], 1e-6)
+        if cfg.binning != 1:
+            box, center = to_full_res(box, center, cfg)
+        return dict(box=box, center=center, conf=conf, found=found, margin=margin,
+                    ms=min(times), steps=steps)
+
+    rows = []
+    print(f"{'image':28s} | {'full res 4512':^34s} | {'binned 1128':^34s} | apart")
+    print(f"{'':28s} | {'center':>12s} {'conf':>5s} {'margin':>6s} {'ms':>5s} {'err':>3s}"
+          f" | {'center':>12s} {'conf':>5s} {'margin':>6s} {'ms':>5s} {'err':>3s} |   px")
+    for full_path, binned_path in pairs:
+        full = cv2.imread(str(full_path), cv2.IMREAD_GRAYSCALE)
+        binned = cv2.imread(str(binned_path), cv2.IMREAD_GRAYSCALE)
+        a, b = run(full, FULL_RES), run(binned, BINNED)
+        gt = (ground_truth or {}).get(full_path.stem)
+        for r in (a, b):
+            r["err"] = float(np.hypot(r["center"][0] - gt[0], r["center"][1] - gt[1])) if gt else None
+        apart = float(np.hypot(a["center"][0] - b["center"][0], a["center"][1] - b["center"][1]))
+        rows.append(dict(image=full_path.stem, full_res=a, binned=b, apart=apart))
+
+        def cols(r):
+            err = f"{r['err']:3.0f}" if r["err"] is not None else "  -"
+            flag = "" if r["found"] else "!"
+            return (f"{str(r['center']):>12s} {r['conf']:5.1f}{flag:1s}{r['margin']:5.1f}x "
+                    f"{r['ms']:5.0f} {err}")
+        print(f"{full_path.stem:28s} | {cols(a)} | {cols(b)} | {apart:4.0f}")
+
+        if save_dir is not None:
+            tiles = []
+            for image, r, cfg in ((full, a, FULL_RES), (binned, b, BINNED)):
+                bx, ce = r["box"], r["center"]
+                if cfg.binning != 1:                  # draw in the binned frame's own pixels
+                    bx = tuple(int(round(v / cfg.binning)) for v in bx)
+                    ce = tuple(int(round((v + 0.5) / cfg.binning - 0.5)) for v in ce)
+                annotated = draw_detection(image, bx, ce, r["conf"], cfg.name, steps=r["steps"])
+                half = int(450 / cfg.binning)         # 900 sensor px wide zoom
+                x0 = int(np.clip(ce[0] - half, 0, image.shape[1] - 2 * half))
+                y0 = int(np.clip(ce[1] - half, 0, image.shape[0] - 2 * half))
+                crop = annotated[y0:y0 + 2 * half, x0:x0 + 2 * half]
+                crop = cv2.resize(crop, (600, 600), interpolation=cv2.INTER_AREA)
+                cv2.putText(crop, f"{cfg.name}  conf {r['conf']:.1f}  margin {r['margin']:.1f}x",
+                            (8, 590), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+                tiles.append(crop)
+            cv2.imwrite(str(Path(save_dir) / f"{full_path.stem}_compare.jpg"), np.hstack(tiles))
+
+    # Summary
+    print()
+    for key, cfg in (("full_res", FULL_RES), ("binned", BINNED)):
+        res = [r[key] for r in rows]
+        line = (f"{cfg.name:14s}: found {sum(r['found'] for r in res)}/{len(res)}, "
+                f"lowest confidence {min(r['conf'] for r in res):.1f} (threshold {cfg.confidence_thresh}), "
+                f"lowest margin {min(r['margin'] for r in res):.1f}x, "
+                f"median time {np.median([r['ms'] for r in res]):.0f} ms")
+        errs = [r["err"] for r in res if r["err"] is not None]
+        if errs:
+            line += f", center error median {np.median(errs):.0f} px / max {max(errs):.0f} px"
+        print(line)
+    print(f"centers apart: median {np.median([r['apart'] for r in rows]):.0f} px, "
+          f"max {max(r['apart'] for r in rows):.0f} px (sensor px)")
+    return rows
+
+
+def bin_image(image: np.ndarray, factor: int = BINNING_FACTOR) -> np.ndarray:
+    """
+    Same as the camera's binning in AVERAGE mode: every factor x factor block of pixels
+    becomes their mean. Rows / columns that don't fill a whole block are dropped (the camera
+    does the same). Color images are converted to gray first (the camera is monochrome).
+    """
+    if image.ndim == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    h, w = (image.shape[0] // factor) * factor, (image.shape[1] // factor) * factor
+    blocks = image[:h, :w].reshape(h // factor, factor, w // factor, factor)
+    binned = blocks.mean(axis=(1, 3), dtype=np.float64)
+    if np.issubdtype(image.dtype, np.integer):
+        binned = np.clip(np.rint(binned), np.iinfo(image.dtype).min, np.iinfo(image.dtype).max)
+    return binned.astype(image.dtype)
+
+def bin_dataset(src_dir: Path = DATASET_FULL_RES, dst_dir: Path = DATASET_BINNED,
+                factor: int = BINNING_FACTOR):
+    """
+    Bins every image of src_dir (see bin_image) and saves it in dst_dir as PNG with the same
+    name, so full-resolution frames look like frames taken with the camera's binning set to
+    factor (4512 x 4512 -> 1128 x 1128 for factor 4). Existing files in dst_dir with the
+    same name are overwritten; src_dir is never modified.
+    """
+    src_dir, dst_dir = Path(src_dir), Path(dst_dir)
+    paths = _image_paths(src_dir)
+    if dst_dir.resolve() == src_dir.resolve():
+        raise ValueError("dst_dir must be different from src_dir (the originals would be overwritten)")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    for p in paths:
+        image = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+        if image is None:
+            print(f"{p.name}: could not be read, skipped")
+            continue
+        binned = bin_image(image, factor)
+        out = dst_dir / f"{p.stem}.png"
+        if not cv2.imwrite(str(out), binned):
+            raise IOError(f"Could not write {out}")
+        print(f"{p.name}: {image.shape[1]}x{image.shape[0]} -> {binned.shape[1]}x{binned.shape[0]}  {out}")
+    print(f"{len(paths)} images binned {factor}x{factor} into {dst_dir}")
+
+
 if __name__ == "__main__":
     sam_segmentation()
+    # test_detection()
+    # bin_dataset()
+    # compare_resolutions()
     # test_image_bit_depth()
     # input("Press enter to test camera")
     # test_camera()

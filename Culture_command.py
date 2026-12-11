@@ -16,7 +16,14 @@ class C_Culture:
         with open(CONFIG_PATH, "r", encoding="utf-8") as file:
             config = json.load(file)
 
-        self.camera = CameraAlvium(**config["camera"])
+        # Two cameras. frontal_camera is the one the routine uses. backward_camera is only connected
+        # if its cam_id is filled in config.json (None otherwise).
+        self.frontal_camera = CameraAlvium(**config["frontal_camera"])
+        self.backward_camera = None
+        if config.get("backward_camera", {}).get("cam_id"):
+            self.backward_camera = CameraAlvium(**config["backward_camera"])
+        else:
+            print("backward_camera: no cam_id in config.json, not connected")
 
         # The 3 Zabers are daisy-chained behind one gateway, so open ONE
         # connection and take each motor's axis from it by serial number.

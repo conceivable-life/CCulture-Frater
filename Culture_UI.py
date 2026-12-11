@@ -1,6 +1,6 @@
 import customtkinter
 from Culture_command import C_Culture
-from Routine import test_sweep_one_cycle
+from Routine import routine_one_pass, routine_two_passes
 from cv2 import imwrite
 from datetime import datetime
 
@@ -63,7 +63,6 @@ class C_Culture_UI:
         self.routine_title_font = (self.font_name, 24)
         self.routine_font = (self.font_name, 12)
         self.routine_button_font = (self.font_name, 16)
-        self.routine_entry_width = 200
         self.routine_button_height = 50
 
         # Routine grid layout organization variables
@@ -82,41 +81,24 @@ class C_Culture_UI:
             "1. En Camera, presionar Start stream.\n"
             "2. En Stage, presionar Go to Well 1.\n"
             "3. Centrar el pozo lo mejor posible en la imagen.\n"
-            "4. Configurar los siguientes parámetros (todos son opcionales):\n"
-            ">> Focus position: plano focal donde se buscarán las células.\n"
-            ">> Offset for sweep: rango de búsqueda alrededor del Focus position. Ej. 0.3 = ±0.3 (recorrido total de 0.6).\n"
-            ">> Templates path: carpeta con los templates (ROIs de células). Para cambiarla, hacer clic derecho en la carpeta, seleccionar Copy as path y pegar la ruta. Se buscan 12 imágenes por pozo (~0.2 s). Se recomienda incluir imágenes enfocadas y desenfocadas.\n"
-            ">> Vel/Acc XY: velocidad y aceleración entre pozos. Valores mayores reducen el tiempo de movimiento, pero pueden desplazar las células.\n"
-            ">> Vel/Acc Z: velocidad y aceleración durante el focus sweep. La cámara captura a 82 FPS; ajustar para maximizar la velocidad sin perder demasiadas imágenes.\n"
+            "4. Presionar una de las rutinas (los parámetros se configuran al inicio de Routine.py):\n"
+            ">> 1-Pass Routine: detección y sweep juntos, pozo por pozo.\n"
+            ">> 2-Pass Routine: primero detección en todos los pozos, luego el sweep en todos los pozos.\n"
         )
 
         # Instructions label for Routine section
         self.routine_instructions_label = customtkinter.CTkLabel(master=self.routine_tab, text=self.routine_instructions_label_txt, font=self.routine_font, justify="left", anchor="w", wraplength=self.WIDTH - self.WIDTH_PADDING - 4 * self.padxvalroutine)
 
-        # Entries for Routine section
-        self.routine_focus_position_entry = customtkinter.CTkEntry(master=self.routine_tab, placeholder_text="Focus position", font=self.routine_font, width=self.routine_entry_width)
-        self.routine_sweep_offset_entry = customtkinter.CTkEntry(master=self.routine_tab, placeholder_text="Offset for sweep", font=self.routine_font, width=self.routine_entry_width)
-        self.routine_template_path_entry = customtkinter.CTkEntry(master=self.routine_tab, placeholder_text="Template path", font=self.routine_font, width=self.routine_entry_width)
-        self.routine_velocity_xy_entry = customtkinter.CTkEntry(master=self.routine_tab, placeholder_text="Velocity XY", font=self.routine_font, width=self.routine_entry_width)
-        self.routine_acceleration_xy_entry = customtkinter.CTkEntry(master=self.routine_tab, placeholder_text="Acceleration XY", font=self.routine_font, width=self.routine_entry_width)
-        self.routine_velocity_z_entry = customtkinter.CTkEntry(master=self.routine_tab, placeholder_text="Velocity Z", font=self.routine_font, width=self.routine_entry_width)
-        self.routine_acceleration_z_entry = customtkinter.CTkEntry(master=self.routine_tab, placeholder_text="Acceleration Z", font=self.routine_font, width=self.routine_entry_width)
-
         # Buttons for Routine section
-        self.routine_start_btn = customtkinter.CTkButton(master=self.routine_tab, text="Start Routine", font=self.routine_button_font, height=self.routine_button_height, fg_color=self.green, command=self.routine_start)
+        self.routine_one_pass_btn = customtkinter.CTkButton(master=self.routine_tab, text="1-Pass Routine", font=self.routine_button_font, height=self.routine_button_height, fg_color=self.green, command=self.routine_one_pass)
+        self.routine_two_pass_btn = customtkinter.CTkButton(master=self.routine_tab, text="2-Pass Routine", font=self.routine_button_font, height=self.routine_button_height, fg_color=self.green, command=self.routine_two_pass)
 
         # Grid layout organization for Routine section
-        self.routine_tab.grid_columnconfigure((0, 1, 2), weight=1)
-        self.routine_title_label.grid(row=0, column=0, columnspan=3, padx=self.padxvalroutine, pady=self.padyvalroutine * 4)
-        self.routine_focus_position_entry.grid(row=1, column=0, padx=self.padxvalroutine, pady=self.padyvalroutine)
-        self.routine_sweep_offset_entry.grid(row=1, column=1, padx=self.padxvalroutine, pady=self.padyvalroutine)
-        self.routine_template_path_entry.grid(row=1, column=2, padx=self.padxvalroutine, pady=self.padyvalroutine)
-        self.routine_velocity_xy_entry.grid(row=2, column=0, padx=self.padxvalroutine, pady=self.padyvalroutine)
-        self.routine_acceleration_xy_entry.grid(row=2, column=1, padx=self.padxvalroutine, pady=self.padyvalroutine)
-        self.routine_velocity_z_entry.grid(row=2, column=2, padx=self.padxvalroutine, pady=self.padyvalroutine)
-        self.routine_acceleration_z_entry.grid(row=3, column=1, padx=self.padxvalroutine, pady=self.padyvalroutine)
-        self.routine_start_btn.grid(row=4, column=0, columnspan=3, padx=self.padxvalroutine, pady=self.padyvalroutine * 4, sticky="ew")
-        self.routine_instructions_label.grid(row=5, column=0, columnspan=3, padx=self.padxvalroutine, pady=self.padyvalroutine, sticky="ew")
+        self.routine_tab.grid_columnconfigure((0, 1), weight=1)
+        self.routine_title_label.grid(row=0, column=0, columnspan=2, padx=self.padxvalroutine, pady=self.padyvalroutine * 4)
+        self.routine_one_pass_btn.grid(row=1, column=0, padx=self.padxvalroutine, pady=self.padyvalroutine * 4, sticky="ew")
+        self.routine_two_pass_btn.grid(row=1, column=1, padx=self.padxvalroutine, pady=self.padyvalroutine * 4, sticky="ew")
+        self.routine_instructions_label.grid(row=2, column=0, columnspan=2, padx=self.padxvalroutine, pady=self.padyvalroutine, sticky="ew")
 
     def _create_camera_tab(self):
 
@@ -253,52 +235,25 @@ class C_Culture_UI:
         self.stage_y_pose_label.grid(row=3, column=5, padx=self.padxvalstage, pady=self.padyvalstage)
 
 # Routine functions
-    @staticmethod
-    def _entry_float(entry: customtkinter.CTkEntry):
-        """Returns the entry as a float, or None if it's blank. Raises ValueError if it's not a number."""
-        text = entry.get().strip()
-        return float(text) if text else None
-
-    def routine_start(self):
-
-        # Read the entries: blank ones become None so the routine uses its defaults
-        try:
-            focus_position = self._entry_float(self.routine_focus_position_entry)
-            distance = self._entry_float(self.routine_sweep_offset_entry)
-            velocity_for_xy = self._entry_float(self.routine_velocity_xy_entry)
-            acceleration_for_xy = self._entry_float(self.routine_acceleration_xy_entry)
-            velocity_for_z = self._entry_float(self.routine_velocity_z_entry)
-            acceleration_for_z = self._entry_float(self.routine_acceleration_z_entry)
-        except ValueError as e:
-            print(f"Routine not started, a value is not a number: {e}")
-            return
-
-        # Path as text; quotes are removed in case it was pasted with "Copy as path"
-        templates_path = self.routine_template_path_entry.get().strip().strip('"') or None
-
+    def routine_one_pass(self):
         if self.culture is None:
-            print(f"Routine start pressed: focus {focus_position}, distance {distance}, templates {templates_path}, "
-                  f"XY vel {velocity_for_xy} acc {acceleration_for_xy}, Z vel {velocity_for_z} acc {acceleration_for_z}")
+            print("1-Pass Routine pressed")
             return
+        routine_one_pass(self.culture)
 
-        test_sweep_one_cycle(
-            self.culture,
-            focus_position=focus_position,
-            distance=distance,
-            templates_path=templates_path,
-            velocity_for_xy=velocity_for_xy,
-            acceleration_for_xy=acceleration_for_xy,
-            velocity_for_z=velocity_for_z,
-            acceleration_for_z=acceleration_for_z,
-        )
+    def routine_two_pass(self):
+        if self.culture is None:
+            print("2-Pass Routine pressed")
+            return
+        routine_two_passes(self.culture)
 
 # Camera functions
     def camera_start_stop_stream(self):
-        if self.culture is not None and not self.culture.camera.is_streaming:
-            self.culture.camera.show_stream()
+        if self.culture is not None and not self.culture.frontal_camera.is_streaming:
+            self.culture.frontal_camera.show_stream()
             self.cam_start_stop_stream_btn.configure(text="Stop stream", fg_color=self.red)
-        elif self.culture is not None and self.culture.camera.is_streaming:
-            self.culture.camera.stop_stream()
+        elif self.culture is not None and self.culture.frontal_camera.is_streaming:
+            self.culture.frontal_camera.stop_stream()
             self.cam_start_stop_stream_btn.configure(text="Start stream", fg_color=self.green)
         else:
             print("Start stream button pressed")
@@ -322,8 +277,8 @@ class C_Culture_UI:
 
         # Set it and show the value the camera actually applied
         try:
-            self.culture.camera.exposure_time = exposure_time
-            self.cam_exp_time_label.configure(text=f"Exp time: {self.culture.camera.exposure_time:.0f} µs")
+            self.culture.frontal_camera.exposure_time = exposure_time
+            self.cam_exp_time_label.configure(text=f"Exp time: {self.culture.frontal_camera.exposure_time:.0f} µs")
         except Exception as e:
             print(f"Could not set exposure time to {exposure_time}: {e}")
 
@@ -346,8 +301,8 @@ class C_Culture_UI:
 
         # Set it and show the value the camera actually applied
         try:
-            self.culture.camera.gain = gain
-            self.cam_gain_label.configure(text=f"Gain: {self.culture.camera.gain:.2f} dB")
+            self.culture.frontal_camera.gain = gain
+            self.cam_gain_label.configure(text=f"Gain: {self.culture.frontal_camera.gain:.2f} dB")
         except Exception as e:
             print(f"Could not set gain to {gain}: {e}")
 
@@ -373,8 +328,8 @@ class C_Culture_UI:
 
         # Set it and show the ROI the camera actually applied (it may adjust it to valid increments)
         try:
-            self.culture.camera.ROI = roi
-            self.cam_roi_label.configure(text=f"ROI: {self.culture.camera.ROI}")
+            self.culture.frontal_camera.ROI = roi
+            self.cam_roi_label.configure(text=f"ROI: {self.culture.frontal_camera.ROI}")
         except Exception as e:
             print(f"Could not set ROI to {roi}: {e}")
 
@@ -395,7 +350,7 @@ class C_Culture_UI:
             print("Update settings pressed")
             return
 
-        camera = self.culture.camera
+        camera = self.culture.frontal_camera
 
         # (label, label prefix, function that reads the value, how to format it)
         settings = [
@@ -436,7 +391,7 @@ class C_Culture_UI:
     def camera_save_frame(self):
         if self.culture is not None:
             try:
-                frame = self.culture.camera.get_frame()
+                frame = self.culture.frontal_camera.get_frame()
                 if frame is None:
                     print("Frame is None, not saving...")
                     return

@@ -832,6 +832,72 @@ class CameraAlvium():
             raise AttributeError("ROI feature not found")
 
     @property
+    @execute_in_system
+    def binning(self) -> int:
+        """Pixel binning, same on both axes: 1 = full resolution, 4 = every 4 x 4 pixels read as one."""
+        return int(self.__camera.get_feature_by_name("BinningHorizontal").get())
+
+    @execute_in_system
+    @feature_handler
+    def set_binning_and_roi(self, binning: int, roi: list[int]) -> list[int]:
+        """
+        Sets the binning and the ROI together (one stream restart). roi = [width, height, offset_x, offset_y]
+        in pixels AT THE NEW BINNING: with binning 4 the full sensor is [1128, 1128, 0, 0]; with binning 1 a
+        450 px ROI is given in full-resolution pixels. Returns the ROI the camera took (sizes rounded down to
+        its increments). The camera's size limits depend on the offsets and the binning, so the order is:
+          1. offsets to 0
+          2. width / height shrunk to what fits at the new binning (else the binning change is refused)
+          3. binning
+          4. width / height (limits read now, at the new binning)
+          5. offsets (limits read now, for the new size)
+        """
+        feature = self.__camera.get_feature_by_name
+        width, height = feature("Width"), feature("Height")
+        offset_x, offset_y = feature("OffsetX"), feature("OffsetY")
+        binning_h, binning_v = feature("BinningHorizontal"), feature("BinningVertical")
+
+        def align(value: int, feat) -> int:
+            """Rounds value down to a multiple of the feature's increment."""
+            try:
+                inc = max(int(feat.get_increment()), 1)
+            except Exception:
+                inc = 8
+            return (int(value) // inc) * inc
+
+        # 1. Offsets to 0: the maximum width / height is the sensor minus the offset
+        offset_x.set(0)
+        offset_y.set(0)
+
+        # 2. Shrink the size so it fits at the new binning (sensor = max size now x current binning)
+        current = int(binning_h.get())
+        sensor_w = width.get_range()[1] * current
+        sensor_h = height.get_range()[1] * current
+        width.set(align(min(width.get(), sensor_w // binning), width))
+        height.set(align(min(height.get(), sensor_h // binning), height))
+
+        # 3. Binning
+        binning_h.set(binning)
+        binning_v.set(binning)
+
+        # 4. Size, within the new binning's limits
+        width.set(align(min(roi[0], width.get_range()[1]), width))
+        height.set(align(min(roi[1], height.get_range()[1]), height))
+
+        # 5. Offsets, within the new size's limits
+        offset_x.set(align(min(roi[2], offset_x.get_range()[1]), offset_x))
+        offset_y.set(align(min(roi[3], offset_y.get_range()[1]), offset_y))
+
+        # Frame rate to the new maximum; no frame of the old size is given out after this
+        try:
+            fps = feature("AcquisitionFrameRate")
+            fps.set(fps.get_range()[1])
+        except (AttributeError, VmbFeatureError):
+            pass
+        if self._frame_handler is not None:
+            self._frame_handler._latest_frame = None
+        return [width.get(), height.get(), offset_x.get(), offset_y.get()]
+
+    @property
     def pixel_format(self) -> PixelFormat:
         """Format the frames are given in (get_frame, display, recording)."""
         return self._output_format
