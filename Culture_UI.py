@@ -122,6 +122,11 @@ class C_Culture_UI:
         # Title label for Camera section
         self.cam_title_label = customtkinter.CTkLabel(master=self.cam_tab, text="Camera", font=self.cam_title_font)
 
+        # Camera selector: every control in this tab acts on the selected camera
+        self.cam_selected = customtkinter.StringVar(value="frontal")
+        self.cam_frontal_radio = customtkinter.CTkRadioButton(master=self.cam_tab, text="Frontal camera", font=self.cam_font, variable=self.cam_selected, value="frontal", command=self.camera_selection_changed)
+        self.cam_backward_radio = customtkinter.CTkRadioButton(master=self.cam_tab, text="Backward camera", font=self.cam_font, variable=self.cam_selected, value="backward", command=self.camera_selection_changed)
+
         # Entries for Camera section
         self.cam_exp_time_entry = customtkinter.CTkEntry(master=self.cam_tab, placeholder_text="Enter exp time", font=self.cam_font, width=self.cam_entry_width)
         self.cam_gain_entry = customtkinter.CTkEntry(master=self.cam_tab, placeholder_text="Enter gain", font=self.cam_font, width=self.cam_entry_width)
@@ -150,25 +155,27 @@ class C_Culture_UI:
         # Grid layout organization for Camera section
         self.cam_tab.grid_columnconfigure((0, 1, 2), weight=1)
         self.cam_title_label.grid(row=0, column=0, columnspan=3, padx=self.padxvalcam, pady=self.padyvalcam * 4)
-        self.cam_start_stop_stream_btn.grid(row=1, column=0, columnspan=3, padx=self.padxvalcam, pady=self.padyvalcam * 2, sticky="ew")
-        self.cam_exp_time_entry.grid(row=2, column=0, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_set_exp_time_btn.grid(row=2, column=1, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_exp_time_label.grid(row=2, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_gain_entry.grid(row=3, column=0, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_set_gain_btn.grid(row=3, column=1, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_gain_label.grid(row=3, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_roi_entry.grid(row=4, column=0, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_set_roi_btn.grid(row=4, column=1, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_roi_label.grid(row=4, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_focus_up_btn.grid(row=5, column=0, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_focus_down_btn.grid(row=5, column=1, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_focus_pos_label.grid(row=5, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_focus_step_entry.grid(row=6, column=0, columnspan=2, padx=self.padxvalcam, pady=self.padyvalcam, sticky="ew")
-        self.cam_fps_label.grid(row=6, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_set_focus_step_btn.grid(row=7, column=0, columnspan=2, padx=self.padxvalcam, pady=self.padyvalcam, sticky="ew")
-        self.cam_focus_step_label.grid(row=7, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
-        self.cam_save_frame_btn.grid(row=8, column=0, columnspan=2, padx=self.padxvalcam, pady=self.padyvalcam, sticky="ew")
-        self.cam_update_settings_btn.grid(row=8, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_frontal_radio.grid(row=1, column=0, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_backward_radio.grid(row=1, column=1, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_start_stop_stream_btn.grid(row=2, column=0, columnspan=3, padx=self.padxvalcam, pady=self.padyvalcam * 2, sticky="ew")
+        self.cam_exp_time_entry.grid(row=3, column=0, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_set_exp_time_btn.grid(row=3, column=1, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_exp_time_label.grid(row=3, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_gain_entry.grid(row=4, column=0, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_set_gain_btn.grid(row=4, column=1, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_gain_label.grid(row=4, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_roi_entry.grid(row=5, column=0, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_set_roi_btn.grid(row=5, column=1, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_roi_label.grid(row=5, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_focus_up_btn.grid(row=6, column=0, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_focus_down_btn.grid(row=6, column=1, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_focus_pos_label.grid(row=6, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_focus_step_entry.grid(row=7, column=0, columnspan=2, padx=self.padxvalcam, pady=self.padyvalcam, sticky="ew")
+        self.cam_fps_label.grid(row=7, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_set_focus_step_btn.grid(row=8, column=0, columnspan=2, padx=self.padxvalcam, pady=self.padyvalcam, sticky="ew")
+        self.cam_focus_step_label.grid(row=8, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
+        self.cam_save_frame_btn.grid(row=9, column=0, columnspan=2, padx=self.padxvalcam, pady=self.padyvalcam, sticky="ew")
+        self.cam_update_settings_btn.grid(row=9, column=2, padx=self.padxvalcam, pady=self.padyvalcam)
 
     def _create_stage_tab(self):
 
@@ -249,15 +256,53 @@ class C_Culture_UI:
         routine_dual_camera_two_passes(self.culture)
 
 # Camera functions
-    def camera_start_stop_stream(self):
-        if self.culture is not None and not self.culture.frontal_camera.is_streaming:
-            self.culture.frontal_camera.show_stream()
+    def _camera_name(self) -> str:
+        """Name of the camera selected with the radio buttons, e.g. "Frontal"."""
+        return self.cam_selected.get().capitalize()
+
+    def _selected_camera(self):
+        """The camera selected with the radio buttons, or None (with a message) if it isn't connected."""
+        if self.culture is None:
+            return None
+        camera = self.culture.frontal_camera if self.cam_selected.get() == "frontal" else self.culture.backward_camera
+        if camera is None:
+            print(f"{self._camera_name()} camera is not connected (check its cam_id in config.json)")
+        return camera
+
+    def _update_stream_button(self, camera):
+        """Shows Start or Stop on the stream button depending on whether the camera is streaming."""
+        if camera is not None and camera.is_streaming:
             self.cam_start_stop_stream_btn.configure(text="Stop stream", fg_color=self.red)
-        elif self.culture is not None and self.culture.frontal_camera.is_streaming:
-            self.culture.frontal_camera.stop_stream()
-            self.cam_start_stop_stream_btn.configure(text="Start stream", fg_color=self.green)
         else:
-            print("Start stream button pressed")
+            self.cam_start_stop_stream_btn.configure(text="Start stream", fg_color=self.green)
+
+    def camera_selection_changed(self):
+        """Radio button changed: the stream button and the labels show the newly selected camera."""
+        print(f"{self._camera_name()} camera selected")
+        for label, name in ((self.cam_exp_time_label, "Exp time"), (self.cam_gain_label, "Gain"),
+                            (self.cam_roi_label, "ROI"), (self.cam_fps_label, "FPS")):
+            label.configure(text=f"{name}: -")
+        camera = self._selected_camera()
+        self._update_stream_button(camera)
+        if camera is not None:
+            self.camera_update_settings()
+
+    def camera_start_stop_stream(self):
+        if self.culture is None:
+            print(f"Start stream button pressed ({self._camera_name()} camera)")
+            return
+        camera = self._selected_camera()
+        if camera is None:
+            return
+        try:
+            if camera.is_streaming:
+                camera.stop_stream()
+            else:
+                # Its own window name, so both cameras can be shown at the same time
+                camera.show_stream(window_name=f"{self._camera_name()} camera")
+        except Exception as e:
+            print(f"Could not start/stop the {self._camera_name()} camera stream: {e}")
+        self._update_stream_button(camera)
 
     def camera_set_exp_time(self):
 
@@ -273,15 +318,18 @@ class C_Culture_UI:
             return
 
         if self.culture is None:
-            print(f"Set exp time pressed ({exposure_time} µs)")
+            print(f"Set exp time pressed ({self._camera_name()} camera, {exposure_time} µs)")
+            return
+        camera = self._selected_camera()
+        if camera is None:
             return
 
         # Set it and show the value the camera actually applied
         try:
-            self.culture.frontal_camera.exposure_time = exposure_time
-            self.cam_exp_time_label.configure(text=f"Exp time: {self.culture.frontal_camera.exposure_time:.0f} µs")
+            camera.exposure_time = exposure_time
+            self.cam_exp_time_label.configure(text=f"Exp time: {camera.exposure_time:.0f} µs")
         except Exception as e:
-            print(f"Could not set exposure time to {exposure_time}: {e}")
+            print(f"Could not set {self._camera_name()} camera exposure time to {exposure_time}: {e}")
 
     def camera_set_gain(self):
 
@@ -297,15 +345,18 @@ class C_Culture_UI:
             return
 
         if self.culture is None:
-            print(f"Set gain pressed ({gain} dB)")
+            print(f"Set gain pressed ({self._camera_name()} camera, {gain} dB)")
+            return
+        camera = self._selected_camera()
+        if camera is None:
             return
 
         # Set it and show the value the camera actually applied
         try:
-            self.culture.frontal_camera.gain = gain
-            self.cam_gain_label.configure(text=f"Gain: {self.culture.frontal_camera.gain:.2f} dB")
+            camera.gain = gain
+            self.cam_gain_label.configure(text=f"Gain: {camera.gain:.2f} dB")
         except Exception as e:
-            print(f"Could not set gain to {gain}: {e}")
+            print(f"Could not set {self._camera_name()} camera gain to {gain}: {e}")
 
     def camera_set_roi(self):
 
@@ -324,15 +375,18 @@ class C_Culture_UI:
             return
 
         if self.culture is None:
-            print(f"Set ROI pressed ({roi})")
+            print(f"Set ROI pressed ({self._camera_name()} camera, {roi})")
+            return
+        camera = self._selected_camera()
+        if camera is None:
             return
 
         # Set it and show the ROI the camera actually applied (it may adjust it to valid increments)
         try:
-            self.culture.frontal_camera.ROI = roi
-            self.cam_roi_label.configure(text=f"ROI: {self.culture.frontal_camera.ROI}")
+            camera.ROI = roi
+            self.cam_roi_label.configure(text=f"ROI: {camera.ROI}")
         except Exception as e:
-            print(f"Could not set ROI to {roi}: {e}")
+            print(f"Could not set {self._camera_name()} camera ROI to {roi}: {e}")
 
     def camera_focus_up(self):
         if self.culture is not None:
@@ -344,14 +398,16 @@ class C_Culture_UI:
         if self.culture is not None:
             self.culture.z_motor.move_relative(-self.cam_focus_step_size)
         else:
-            print("Focus up pressed")
+            print("Focus down pressed")
 
     def camera_update_settings(self):
         if self.culture is None:
-            print("Update settings pressed")
+            print(f"Update settings pressed ({self._camera_name()} camera)")
             return
-
-        camera = self.culture.frontal_camera
+        camera = self._selected_camera()
+        if camera is None:
+            return
+        self._update_stream_button(camera)
 
         # (label, label prefix, function that reads the value, how to format it)
         settings = [
@@ -390,15 +446,19 @@ class C_Culture_UI:
         self.cam_focus_step_label.configure(text=f"Focus step size: {self.cam_focus_step_size}")
 
     def camera_save_frame(self):
-        if self.culture is not None:
+        if self.culture is None:
+            print(f"Save frame pressed ({self._camera_name()} camera)")
+            return
+        camera = self._selected_camera()
+        if camera is not None:
             try:
-                frame = self.culture.frontal_camera.get_frame()
+                frame = camera.get_frame()
                 if frame is None:
                     print("Frame is None, not saving...")
                     return
-                # Timestamp down to milliseconds so every press creates a new file
+                # Camera name + timestamp down to milliseconds so every press creates a new file
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-                file_name = f"Frame_{timestamp}.png"
+                file_name = f"Frame_{self._camera_name()}_{timestamp}.png"
                 if imwrite(file_name, frame):
                     print(f"Frame saved as {file_name}")
                 else:
