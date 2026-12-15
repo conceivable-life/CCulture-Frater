@@ -36,7 +36,9 @@
         "host": "zaber-145389.local"
     },
 
-    "well_origin_x": 45.92,
-    "well_origin_y": 11.52,
+    "front_dish_well_1_origin_x": 44.77,
+    "front_dish_well_1_origin_y": 11.72,
+    "back_dish_well_1_origin_x": 45.92,
+    "back_dish_well_1_origin_y": 11.52,
     "spacing": 7.575
 }

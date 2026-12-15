@@ -34,7 +34,8 @@ class C_Culture:
         self.x_motor = self._connect_zaber(config["zaber_x"], "x")
         self.y_motor = self._connect_zaber(config["zaber_y"], "y")
         self.z_motor = self._connect_zaber(config["zaber_z"], "z")
-        self.dish = Dish([config["well_origin_x"], config["well_origin_y"]], config["spacing"])
+        self.dish_front = Dish([config["front_dish_well_1_origin_x"], config["front_dish_well_1_origin_y"]], config["spacing"])
+        self.dish_back  = Dish([config["back_dish_well_1_origin_x"], config["back_dish_well_1_origin_y"]], config["spacing"])
 
     def _connect_zaber(self, zaber_config: dict, name: str) -> LinearZaber:
         axes = self.zaber_controller.get_axes(zaber_config["serial_number"])

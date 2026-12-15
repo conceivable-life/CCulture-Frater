@@ -293,7 +293,7 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
         ground_truth = {}
         move_z(Z_BASELINE)
         for well in wells:
-            culture.move_xy_to(culture.dish.well[well - 1])
+            culture.move_xy_to(culture.dish_front.well[well - 1])
             sleep(R.SETTLE_TIME)
             handler.get_click_coordinates()     # forget clicks made while moving
             print(f"Well {well}: click the center of the specimen in the '{WINDOW_NAME}' window")
@@ -306,7 +306,7 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
             center = (int(round(click_x * scale_x)), int(round(click_y * scale_y)))
             ground_truth[well] = {"click_window_px": [click_x, click_y], "center_px": list(center),
                                   "box_px": list(_gt_box(center)),
-                                  "xy_mm": list(culture.dish.well[well - 1]), "z_mm": Z_BASELINE}
+                                  "xy_mm": list(culture.dish_front.well[well - 1]), "z_mm": Z_BASELINE}
             print(f"Well {well}: specimen at {center} px (clicked at {click_x}, {click_y} in the window)")
         (out_dir / "ground_truth.json").write_text(json.dumps({str(w): g for w, g in ground_truth.items()}, indent=2),
                                                    encoding="utf-8")
@@ -322,7 +322,7 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
                 well_dir.mkdir(exist_ok=True)
                 gt = ground_truth[well]
                 gt_box = tuple(gt["box_px"])
-                culture.move_xy_to(culture.dish.well[well - 1])
+                culture.move_xy_to(culture.dish_front.well[well - 1])
                 rows = []
                 for number, offset in enumerate(offsets, start=1):
                     z = round(Z_BASELINE + offset, 4)

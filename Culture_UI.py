@@ -549,7 +549,7 @@ class C_Culture_UI:
 
         # Move to well 1 and update the stage labels with the new position
         try:
-            self.culture.move_xy_to(self.culture.dish.well[0])
+            self.culture.move_xy_to(self.culture.dish_front.well[0])
             self.stage_update_settings()
         except Exception as e:
             print(f"Could not move to Well 1: {e}")
