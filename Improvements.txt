@@ -1,3 +1,8 @@
 TODO:
     - Improved cell detection algorithm
+
+
+
+Front: 47.27, 20.155, 12.78
+Back:  48.48, 20.155, 12.49
     

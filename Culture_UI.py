@@ -1,6 +1,6 @@
 import customtkinter
 from Culture_command import C_Culture
-from Routine import routine_one_pass, routine_two_passes, routine_dual_camera_two_passes
+from Routine import routine_one_pass, routine_two_passes, routine_dual_camera_two_passes, routine_dual_camera_two_passes_front_and_back
 from cv2 import imwrite
 from datetime import datetime
 
@@ -253,7 +253,8 @@ class C_Culture_UI:
             print("2-Pass Routine pressed")
             return
         # routine_two_passes(self.culture)
-        routine_dual_camera_two_passes(self.culture)
+        # routine_dual_camera_two_passes(self.culture)
+        routine_dual_camera_two_passes_front_and_back(self.culture)
 
 # Camera functions
     def _camera_name(self) -> str:

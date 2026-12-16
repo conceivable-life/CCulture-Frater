@@ -413,7 +413,17 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
         console_file.close()
     return out_dir
 
+def test_wells(culture: C_Culture):
+    culture.frontal_camera.show_stream()
+    sleep(2)
+    for i in range(culture.dish_front.number_of_wells):
+        culture.move_xy_to(culture.dish_front.well[i])
+        sleep(1.5)
+    sleep(2)
+    culture.frontal_camera.stop_stream()
+
+
 
 if __name__ == "__main__":
     c = C_Culture()
-    test_z_range_tolerance(c)
+    test_wells(c)
