@@ -414,13 +414,24 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
     return out_dir
 
 def test_wells(culture: C_Culture):
-    culture.frontal_camera.show_stream()
+    culture.backward_camera.show_stream()
     sleep(2)
-    for i in range(culture.dish_front.number_of_wells):
-        culture.move_xy_to(culture.dish_front.well[i])
+    for i in range(culture.dish_back.number_of_wells):
+        print(f"Going to well {i+1}")
+        
+        try:
+            culture.x_motor.move_absolute(culture.dish_back.well[i][0])
+        except Exception as e:
+            print(f"Couldn't move in X axis to well {i+1}: {e}")
+
+        try:
+            culture.y_motor.move_absolute(culture.dish_back.well[i][1])
+        except Exception as e:
+            print(f"Couldn't move in Y axis to well {i+1}: {e}")
+        
         sleep(1.5)
     sleep(2)
-    culture.frontal_camera.stop_stream()
+    culture.backward_camera.stop_stream()
 
 
 
