@@ -1,8 +1,11 @@
-TODO:
-    - Improved cell detection algorithm
+Culture features:
+    - 2 embryos in well 35mm
+    - 2 embryos in well 60mm
+    - D4 and D5 embryos
+    - (OPTIONAL) same FOV for embryo in different dishes
 
+HOY:
+    - Probar multiple ROIs (Tests.py)
+    - Embryos D5 dual camera (checar que pozos)
+    - Test multiple ROIs (checar que pozos)
 
-
-Front: 47.27, 20.155, 12.78
-Back:  48.48, 20.155, 12.49
-    

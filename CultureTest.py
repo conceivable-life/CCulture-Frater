@@ -333,7 +333,7 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
                         print(f"  Try {number}, Z {z:.3f}: no frame received")
                         continue
                     steps = {}
-                    detection = locate_specimen(frame, steps, R.DETECTION_CONFIDENCE)
+                    detection = locate_specimen(frame, steps, R.DETECTION_CONFIDENCE)[0]
                     box, center, confidence = detection.box, detection.center, detection.confidence   # sensor px
                     on_cell = (gt_box[0] <= center[0] <= gt_box[0] + gt_box[2]
                                and gt_box[1] <= center[1] <= gt_box[1] + gt_box[3])

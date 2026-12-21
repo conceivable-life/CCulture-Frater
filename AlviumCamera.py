@@ -258,7 +258,13 @@ class CameraAlvium():
         self.__recording_error = None
         self.__last_frame = None
         self.frame = None
-        
+
+        # Multiple ROI (see set_multi_roi): regions the camera took, where each sits in the merged frame,
+        # and the binning / ROI to go back to on exit_multi_roi
+        self._multi_regions: list[list[int]] | None = None
+        self._multi_layout: tuple[int, int, list[tuple[int, int]]] | None = None
+        self._single_state: tuple[int, list[int]] | None = None
+
         with self.__system as sys:
             try:
                 camera = sys.get_camera_by_id(cam_id)
@@ -410,6 +416,7 @@ class CameraAlvium():
         #   Sensitivity improves (more photons per effective pixel).
         #   Spatial resolution is reduced proportionally.
         print("  [2/6] Binning...")
+        self._leave_multi_roi()             # a previous run may have left the camera in multiple ROI
         try:
             if binning is not None:
                 self._change_binning(binning)
@@ -799,6 +806,8 @@ class CameraAlvium():
             return (val // max(inc, 1)) * max(inc, 1)
     
         try:
+            self._leave_multi_roi()         # multiple ROI locks the size and offsets
+            self._single_state = None
             width = self.__camera.get_feature_by_name('Width')
             height = self.__camera.get_feature_by_name('Height')
             offset_x = self.__camera.get_feature_by_name('OffsetX')
@@ -912,6 +921,9 @@ class CameraAlvium():
         offset_x, offset_y = feature("OffsetX"), feature("OffsetY")
         align = self._align
 
+        # 0. Out of multiple ROI (it locks the size / offsets and refuses binning)
+        self._leave_multi_roi()
+
         # 1-3. Offsets to 0, size shrunk to fit, binning (step by step, see _change_binning)
         self._change_binning(binning)
 
@@ -932,6 +944,211 @@ class CameraAlvium():
         if self._frame_handler is not None:
             self._frame_handler._latest_frame = None
         return [width.get(), height.get(), offset_x.get(), offset_y.get()]
+
+    # ------------------------------------------------------------------ multiple ROI
+    # Only on Alvium GigE / USB models with a Sony IMX global shutter sensor (MultipleRegionControl in the
+    # Alvium Features Reference). The camera sends ONE merged frame holding all regions; split_frame cuts it
+    # back into one image per region. Multi-ROI refuses binning and ReverseX / ReverseY, so set_multi_roi
+    # goes to binning 1 and exit_multi_roi puts back the binning and ROI from before.
+
+    @property
+    def is_multi_roi(self) -> bool:
+        """True while the camera is in multiple ROI mode (set_multi_roi until exit_multi_roi)."""
+        return self._multi_regions is not None
+
+    @property
+    def multi_regions(self) -> list[list[int]] | None:
+        """Regions the camera took, [[width, height, offset_x, offset_y], ...] in sensor pixels, or None."""
+        return None if self._multi_regions is None else [list(r) for r in self._multi_regions]
+
+    @staticmethod
+    def _set_switch(feat, on: bool) -> None:
+        """Sets an on/off feature, whether the camera has it as a Boolean or as an On / Off enumeration."""
+        if hasattr(feat, "get_available_entries"):
+            feat.set("On" if on else "Off")
+        else:
+            feat.set(on)
+
+    @staticmethod
+    def _get_switch(feat) -> bool:
+        """Reads an on/off feature, Boolean or On / Off enumeration."""
+        value = feat.get()
+        return str(value) == "On" if hasattr(feat, "get_available_entries") else bool(value)
+
+    @staticmethod
+    def _compress_axis(spans: list[tuple[int, int]]) -> tuple[int, list[int]]:
+        """
+        spans = [(start, length), ...] of the regions on one sensor axis. Returns the merged frame's length on
+        that axis and where each span starts in it: sensor lines no region uses are dropped, the rest keep
+        their order (regions side by side on the sensor are side by side in the merged frame).
+        """
+        merged: list[list[int]] = []
+        for start, length in sorted(spans):
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], start + length)
+            else:
+                merged.append([start, start + length])
+        starts = []
+        for start, _ in spans:
+            out = 0
+            for a, b in merged:
+                if a <= start < b:
+                    starts.append(out + start - a)
+                    break
+                out += b - a
+        return sum(b - a for a, b in merged), starts
+
+    def _leave_multi_roi(self) -> None:
+        """
+        Camera already open: switches multiple ROI off if it's on, so Width / Height / OffsetX / OffsetY can
+        be set again (the camera then applies Region0's size and position to the single ROI). Does nothing
+        on cameras without multiple ROI.
+        """
+        try:
+            enable = self.__camera.get_feature_by_name("MultipleRegionEnable")
+            if self._get_switch(enable):
+                self._set_switch(enable, False)
+        except VmbFeatureError:
+            pass
+        self._multi_regions = None
+        self._multi_layout = None
+
+    @execute_in_system
+    @feature_handler
+    def set_multi_roi(self, regions: list[list[int]]) -> list[list[int]]:
+        """
+        Multiple ROI: the camera crops 2 to 4 separate regions of the sensor and sends them in one merged
+        frame (split it with split_frame). regions = [[width, height, offset_x, offset_y], ...] in sensor
+        (full-resolution) pixels; they must not overlap. Sizes and offsets are rounded down to the camera's
+        increment (8 px).
+
+        The first call goes from single ROI to multiple ROI: it remembers the binning and ROI (for
+        exit_multi_roi), turns off ReverseX / ReverseY and goes to binning 1. Later calls only move the
+        regions. The camera also turns off defect pixel correction, and auto exposure / gain only look at
+        Region0. Returns the regions the camera took.
+        """
+        if not 2 <= len(regions) <= 4:
+            raise ValueError(f"Multiple ROI takes 2 to 4 regions, got {len(regions)}")
+        for i, a in enumerate(regions):
+            for j, b in enumerate(regions[i + 1:], i + 1):
+                if a[2] < b[2] + b[0] and b[2] < a[2] + a[0] and a[3] < b[3] + b[1] and b[3] < a[3] + a[1]:
+                    raise ValueError(f"Region{i} {a} and Region{j} {b} overlap")
+
+        feature = self.__camera.get_feature_by_name
+        try:
+            enable = feature("MultipleRegionEnable")
+            selector = feature("SubRegionSelector")
+        except VmbFeatureError:
+            raise AttributeError(f"Camera {self._cam_id} has no multiple ROI "
+                                 "(only Alvium GigE / USB with a Sony IMX global shutter sensor)")
+        available = [str(e) for e in selector.get_available_entries()]
+        if len(regions) > len(available):
+            raise ValueError(f"Camera {self._cam_id} has {len(available)} regions, got {len(regions)}")
+
+        if self._get_switch(enable):
+            # Already in multiple ROI: back to single ROI while the regions move (subregions are set in
+            # single ROI mode and take effect when MultipleRegionEnable goes True). Binning stays 1.
+            self._set_switch(enable, False)
+        else:
+            # From single ROI: remember where to go back to, then what multiple ROI refuses
+            self._single_state = (int(feature("BinningHorizontal").get()),
+                                  [feature(n).get() for n in ("Width", "Height", "OffsetX", "OffsetY")])
+            for name in ("ReverseX", "ReverseY"):
+                try:
+                    if feature(name).get():
+                        feature(name).set(False)
+                except VmbFeatureError:
+                    pass
+            self._change_binning(1)
+        self._multi_regions = None
+        self._multi_layout = None
+        feature("MultipleRegionArrangement").set("Free")
+
+        # Extra regions off first: each region's size / offset limits depend on the regions that are on,
+        # so Region0 gets the whole sensor to move in and none overlaps an old position half way through
+        sub_mode = feature("SubRegionMode")
+        for name in available[1:]:
+            selector.set(name)
+            self._set_switch(sub_mode, False)
+
+        sub_w, sub_h = feature("SubRegionWidth"), feature("SubRegionHeight")
+        sub_x, sub_y = feature("SubRegionOffsetX"), feature("SubRegionOffsetY")
+        align = self._align
+        for name, (w, h, x, y) in zip(available, regions):
+            selector.set(name)
+            sub_x.set(0)                    # offsets to 0 first: the size limits are the sensor minus them
+            sub_y.set(0)
+            sub_w.set(align(min(w, sub_w.get_range()[1]), sub_w))
+            sub_h.set(align(min(h, sub_h.get_range()[1]), sub_h))
+            sub_x.set(align(min(x, sub_x.get_range()[1]), sub_x))
+            sub_y.set(align(min(y, sub_y.get_range()[1]), sub_y))
+            if name != available[0]:        # Region0 is always on
+                self._set_switch(sub_mode, True)
+
+        self._set_switch(enable, True)
+
+        # Regions as the camera took them, and where each lands in the merged frame
+        taken = []
+        for name in available[:len(regions)]:
+            selector.set(name)
+            taken.append([sub_w.get(), sub_h.get(), sub_x.get(), sub_y.get()])
+        out_w, xs = self._compress_axis([(r[2], r[0]) for r in taken])
+        out_h, ys = self._compress_axis([(r[3], r[1]) for r in taken])
+        frame_w, frame_h = feature("Width").get(), feature("Height").get()
+        self._multi_regions = taken
+        if (frame_w, frame_h) == (out_w, out_h):
+            self._multi_layout = (out_w, out_h, list(zip(xs, ys)))
+        else:
+            # The camera packs the regions differently from what split_frame assumes: refuse to split
+            # rather than cut the wrong pixels
+            self._multi_layout = None
+            print(f"Warning: multi-ROI frame is {frame_w} x {frame_h}, split_frame expected {out_w} x {out_h} "
+                  f"for regions {taken}; split_frame is disabled for this layout")
+
+        try:
+            fps = feature("AcquisitionFrameRate")
+            fps.set(fps.get_range()[1])
+        except (AttributeError, VmbFeatureError):
+            pass
+        if self._frame_handler is not None:
+            self._frame_handler._latest_frame = None
+        return [list(r) for r in taken]
+
+    def split_frame(self, frame: np.ndarray = None) -> list[np.ndarray]:
+        """
+        Cuts a merged multi-ROI frame into one image per region, in the order given to set_multi_roi.
+        frame = None takes one with get_frame(). Each image is a copy of shape (height, width[, channels]).
+        """
+        if self._multi_regions is None:
+            raise RuntimeError("Not in multiple ROI mode: call set_multi_roi first")
+        if self._multi_layout is None:
+            raise RuntimeError(f"The camera's merged frame doesn't match the expected layout for regions "
+                               f"{self._multi_regions}; check a frame by hand")
+        if frame is None:
+            frame = self.get_frame()
+        out_w, out_h, starts = self._multi_layout
+        if frame.shape[:2] != (out_h, out_w):
+            raise ValueError(f"Frame is {frame.shape[1]} x {frame.shape[0]}, the multi-ROI frame is "
+                             f"{out_w} x {out_h} (a frame from before the ROI changed?)")
+        return [frame[y:y + r[1], x:x + r[0]].copy() for (x, y), r in zip(starts, self._multi_regions)]
+
+    def exit_multi_roi(self, binning: int = None, roi: list[int] = None) -> list[int]:
+        """
+        Leaves multiple ROI and goes back to a single ROI: by default the binning and ROI from before
+        set_multi_roi; or binning / roi given here (roi = [width, height, offset_x, offset_y] at that binning,
+        as for set_binning_and_roi). Returns the ROI the camera took.
+        """
+        if self._single_state is None and not self.is_multi_roi and binning is None and roi is None:
+            return self.ROI                 # not in multiple ROI (and no half-done set_multi_roi): nothing to undo
+        saved_binning, saved_roi = self._single_state or (None, None)
+        if binning is None:
+            binning = saved_binning if saved_binning is not None else 1
+        if roi is None:
+            # Nothing saved for this binning: full sensor (set_binning_and_roi caps the size to the sensor)
+            roi = saved_roi if saved_roi is not None and binning == saved_binning else [10**6, 10**6, 0, 0]
+        result = self.set_binning_and_roi(binning, roi)     # leaves multi-ROI first (_leave_multi_roi)
+        self._single_state = None
+        return result
 
     @property
     def pixel_format(self) -> PixelFormat:

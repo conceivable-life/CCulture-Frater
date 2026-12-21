@@ -246,6 +246,187 @@ def test_binning(camera_name: str = "frontal_camera"):
                 camera.stop_stream()
 
 
+# Multiple ROI test layouts, [[width, height, offset_x, offset_y], ...] in sensor pixels (4512 x 4512)
+MULTI_ROI_LAYOUTS = {
+    "side by side": [[456, 456, 1000, 2000], [456, 456, 3000, 2000]],
+    "stacked":      [[456, 456, 2000, 800], [456, 456, 2000, 3000]],
+    "diagonal":     [[456, 456, 800, 800], [456, 456, 3000, 3000]],
+    "diagonal, different sizes": [[456, 456, 800, 800], [600, 304, 2800, 3200]],
+}
+MULTI_ROI_FEATURES = ("MultipleRegionEnable", "MultipleRegionArrangement", "SubRegionSelector", "SubRegionMode",
+                      "SubRegionWidth", "SubRegionHeight", "SubRegionOffsetX", "SubRegionOffsetY",
+                      "Width", "Height", "OffsetX", "OffsetY", "BinningHorizontal", "ReverseX", "ReverseY")
+MULTI_ROI_MATCH = 10.0          # mean |difference| (8-bit levels) under which a split region matches its single-ROI shot
+
+def test_multi_roi(camera_name: str = "frontal_camera", cycles: int = 20,
+                   save_dir: Path = IMAGES_DIR / "MultiROI"):
+    """
+    Tests multiple ROI (set_multi_roi / split_frame / exit_multi_roi) on the real camera. Keep the scene still.
+      1. Prints the camera's multi-ROI features (missing = this model has no multiple ROI, the test stops).
+      2. For each layout in MULTI_ROI_LAYOUTS: shoots every region alone (single ROI, binning 1) as a reference,
+         then all regions in multi-ROI, splits the merged frame and compares each piece with its reference.
+         A small difference = split_frame cuts the right pixels. Frames are saved to save_dir.
+      3. Switch reliability: `cycles` times binning 4 full FOV -> 2 ROIs -> 2 ROIs moved -> back, checking
+         every frame's size.
+      4. The same switch once while streaming.
+    Copy the whole output.
+    """
+    import Routine as R
+    from vmbpy import VmbSystem
+
+    config = _load_config()
+    camera = CameraAlvium(**config[camera_name])
+    cam = camera._CameraAlvium__camera          # the vmbpy camera inside CameraAlvium
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Features
+    print(f"\n=== {camera_name}: multiple ROI features")
+    with VmbSystem.get_instance(), cam:
+        for name in MULTI_ROI_FEATURES:
+            try:
+                feat = cam.get_feature_by_name(name)
+                value = feat.get()
+            except Exception:
+                print(f"  {name:<28}n/a")
+                continue
+            extra = type(feat).__name__
+            try:
+                extra += f"  range {feat.get_range()}  increment {feat.get_increment()}"
+            except Exception:
+                try:
+                    extra += f"  options {[str(e) for e in feat.get_available_entries()]}"
+                except Exception:
+                    pass
+            print(f"  {name:<28}{str(value):<16}{extra}")
+        try:
+            cam.get_feature_by_name("MultipleRegionEnable")
+        except Exception:
+            print("This camera has no multiple ROI: test stopped")
+            return
+
+    def merged_frame() -> np.ndarray:
+        frame = camera.get_direct_frame()
+        if camera.is_multi_roi and camera._multi_layout is not None:
+            w, h, _ = camera._multi_layout
+            if frame.shape[:2] != (h, w):
+                raise AssertionError(f"frame {frame.shape[1]} x {frame.shape[0]}, expected {w} x {h}")
+        return frame
+
+    # 2. Layouts: split pieces against single-ROI references
+    results = {}
+    for label, regions in MULTI_ROI_LAYOUTS.items():
+        print(f"\n=== Layout '{label}': {regions}")
+        tag = label.replace(" ", "_").replace(",", "")
+        try:
+            camera.set_binning_and_roi(R.DETECTION_BINNING, R.FULL_ROI)
+            references = []
+            for i, region in enumerate(regions):
+                took = camera.set_binning_and_roi(1, region)
+                references.append(camera.get_direct_frame())
+                print(f"  reference Region{i}: single ROI {took}, frame {references[-1].shape}")
+                cv2.imwrite(str(save_dir / f"{tag}_reference{i}.png"), references[-1])
+
+            camera.set_binning_and_roi(R.DETECTION_BINNING, R.FULL_ROI)
+            start = perf_counter()
+            taken = camera.set_multi_roi(regions)
+            print(f"  set_multi_roi took {taken} in {perf_counter() - start:.2f} s, "
+                  f"merged frame {camera.ROI[0]} x {camera.ROI[1]}")
+            frame = camera.get_direct_frame()
+            cv2.imwrite(str(save_dir / f"{tag}_merged.png"), frame)
+            print(f"  merged frame {frame.shape}")
+            if camera._multi_layout is None:
+                print("  split_frame disabled: the camera's merged layout isn't what it assumes. Look at the "
+                      "saved merged frame against the references")
+                results[label] = "layout mismatch"
+                continue
+            pieces = camera.split_frame(frame)
+            ok = True
+            for i, (piece, ref) in enumerate(zip(pieces, references)):
+                cv2.imwrite(str(save_dir / f"{tag}_split{i}.png"), piece)
+                if piece.shape != ref.shape:
+                    print(f"  Region{i}: piece {piece.shape} vs reference {ref.shape}  <-- size differs")
+                    ok = False
+                    continue
+                diff = float(np.mean(np.abs(piece.astype(np.int16) - ref.astype(np.int16))))
+                # Baseline: the same piece against the other references of its size (should be far larger)
+                others = [float(np.mean(np.abs(piece.astype(np.int16) - o.astype(np.int16))))
+                          for j, o in enumerate(references) if j != i and o.shape == piece.shape]
+                match = diff < MULTI_ROI_MATCH
+                ok &= match
+                print(f"  Region{i}: |split - reference| = {diff:.1f}"
+                      + (f"  (vs other regions {', '.join(f'{o:.1f}' for o in others)})" if others else "")
+                      + ("  match" if match else "  <-- NO MATCH"))
+            results[label] = "ok" if ok else "pieces don't match"
+        except Exception as e:
+            print(f"  failed: {e!r}")
+            results[label] = f"error {e!r}"
+        finally:
+            try:
+                camera.exit_multi_roi()
+            except Exception as e:
+                print(f"  exit_multi_roi failed: {e!r}")
+
+    # 3. Switch reliability: binning 4 full FOV -> 2 ROIs -> 2 ROIs moved -> back, `cycles` times
+    print(f"\n=== {cycles} switch cycles: binning 4 full FOV -> diagonal -> side by side -> exit")
+    camera.set_binning_and_roi(R.DETECTION_BINNING, R.FULL_ROI)
+    full_shape = camera.get_direct_frame().shape
+    failures, times = 0, []
+    for cycle in range(cycles):
+        try:
+            start = perf_counter()
+            camera.set_multi_roi(MULTI_ROI_LAYOUTS["diagonal"])
+            merged_frame()
+            camera.set_multi_roi(MULTI_ROI_LAYOUTS["side by side"])
+            camera.split_frame(merged_frame())
+            camera.exit_multi_roi()
+            back = camera.get_direct_frame().shape
+            times.append(perf_counter() - start)
+            if back != full_shape:
+                raise AssertionError(f"back to {back}, expected {full_shape}")
+        except Exception as e:
+            failures += 1
+            print(f"  cycle {cycle}: failed {e!r}")
+            try:
+                camera.set_binning_and_roi(R.DETECTION_BINNING, R.FULL_ROI)
+            except Exception as e2:
+                print(f"  cycle {cycle}: recovery failed {e2!r}, test stopped")
+                break
+    if times:
+        print(f"  {cycles - failures}/{cycles} cycles ok, {np.mean(times):.2f} s per cycle "
+              f"(max {max(times):.2f} s)")
+    results["switch cycles"] = f"{failures} failed of {cycles}"
+
+    # 4. The same switch while streaming
+    print("\n=== Streaming: binning 4 full FOV -> diagonal -> moved -> exit")
+    try:
+        camera.start_streaming()
+        sleep(1)
+        print("  full FOV frame", camera.get_display_frame(blocking=True, timeout=2).shape)
+        for label in ("diagonal", "diagonal, different sizes"):
+            camera.set_multi_roi(MULTI_ROI_LAYOUTS[label])
+            frame = camera.get_display_frame(blocking=True, timeout=2)
+            print(f"  {label}: frame {None if frame is None else frame.shape}, pieces "
+                  f"{[p.shape for p in camera.split_frame(frame)]}")
+        camera.exit_multi_roi()
+        sleep(0.5)
+        print("  back:", camera.get_display_frame(blocking=True, timeout=2).shape)
+        results["streaming"] = "ok"
+    except Exception as e:
+        print(f"  failed: {e!r}")
+        results["streaming"] = f"error {e!r}"
+    finally:
+        camera.stop_stream()
+        try:
+            camera.exit_multi_roi()
+        except Exception:
+            pass
+
+    print("\n=== Summary")
+    for label, result in results.items():
+        print(f"  {label:<28}{result}")
+    print(f"Frames saved in {save_dir}")
+
+
 def _png_header(path: Path) -> tuple[int, int, int, int]:
     """Reads width, height, bit depth and color type straight from the PNG IHDR chunk."""
     with open(path, "rb") as file:
@@ -329,7 +510,7 @@ def sam_segmentation(folder: Path = OOCYTES_DIR, model_name: str = "sam2_s.pt", 
     Needs ultralytics, so run it with the sam2_env conda env:
         C:\\Users\\rober\\miniconda3\\envs\\sam2_env\\python.exe Tests.py
     """
-
+    return
     from ultralytics import SAM     # only here: ultralytics is in sam2_env, not in cculture
     model = SAM(str(folder / model_name))
     images = sorted(p for p in folder.glob("*.png") if not p.stem.endswith(SAM_SUFFIX))
@@ -387,7 +568,7 @@ def test_detection(path: Path = TEST_FOLDER, save_dir: str = None):
         image = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
         steps = {}
         start = perf_counter()
-        box, center, confidence = detect_specimen(image, steps)
+        box, center, confidence = detect_specimen(image, steps)[0]
         elapsed = (perf_counter() - start) * 1000
         cfg = steps["settings"]
         found = confidence >= cfg.confidence_thresh
@@ -429,7 +610,7 @@ def compare_resolutions(full_res_dir: Path = DATASET_FULL_RES, binned_dir: Path 
         for _ in range(max(1, repeats)):
             steps = {}
             t = perf_counter()
-            box, center, conf = detect_specimen(image, steps, cfg)
+            box, center, conf = detect_specimen(image, steps, cfg)[0]
             times.append((perf_counter() - t) * 1000)
         found = conf >= cfg.confidence_thresh
         margin = conf / max(steps["runner_up"], 1e-6)
@@ -537,7 +718,8 @@ def bin_dataset(src_dir: Path = DATASET_FULL_RES, dst_dir: Path = DATASET_BINNED
 
 
 if __name__ == "__main__":
-    sam_segmentation()
+    test_multi_roi()
+    # test_multi_roi()
     # test_binning()
     # test_detection()
     # bin_dataset()

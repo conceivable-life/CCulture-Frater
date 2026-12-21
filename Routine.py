@@ -64,6 +64,8 @@ ROI_SIZE = 450                  # px, square camera ROI centered on the detected
 DETECTION_PIXEL_FORMAT = PixelFormat.Mono8  # format of every frame outside the sweeps (detection, autofocus)
 FULL_ROI_DIR_NAME = "Full ROI"  # Run_x/Full ROI/Well_x.png: one full-FOV 8-bit image (binned) per specified well,
                                 # found or not (the try that found the specimen, else the best try)
+SPECIMENS_PER_WELL = 2          # routine_two_passes_two_specimen: specimens looked for in every well, each
+                                # with its own ROI and sweep (every other routine looks for 1)
 
 # Step 3: focal plane slicing
 SWEEP_DISTANCE = 0.15           # mm, each sweep goes between base focus + this and base focus - this
@@ -108,6 +110,8 @@ DUAL_CAMERAS = {"Frontal": "frontal_camera", "Backward": "backward_camera"}   # 
 # Dual camera, front and back (routine_dual_camera_two_passes_front_and_back): each camera has its own dish
 # origin, so every step is done twice, front dish first, then back dish, each with its own XY and base focus
 DUAL_DISHES = {"Frontal": "dish_front", "Backward": "dish_back"}    # camera name: C_Culture attribute of its dish
+DISHES = "both"                 # dishes that routine visits: "front", "back" or "both" (front first, then back)
+DISH_CAMERAS = {"front": ["Frontal"], "back": ["Backward"], "both": ["Frontal", "Backward"]}   # DISHES: its cameras, in order
 
 
 # =====================================================================================
@@ -262,13 +266,17 @@ def _valid_roi(box) -> list[int]:
     (x_offset, width), (y_offset, height) = roi
     return [width, height, x_offset, y_offset]
 
-def _save_detection_images(frame, steps, detection, label, image_dir: Path) -> None:
-    """Saves the frame with the detection drawn and the grid of detection steps (runs in the save pool)."""
+def _save_detection_images(frame, steps, detections: list, labels: list, label: str, image_dir: Path) -> None:
+    """
+    Saves, for every detection, the frame with it drawn (<labels[i]>_frame.jpg), and the grid of detection
+    steps of the best one (<label>_steps.jpg). Runs in the save pool.
+    """
     image_dir.mkdir(parents=True, exist_ok=True)
-    _write_frame(image_dir / f"{label}_frame.jpg",
-                 draw_detection(frame, detection.box_in_frame, detection.center_in_frame, detection.confidence,
-                                label, detection.threshold, ROI_SIZE, size=DETECTION_IMAGE_SIZE, steps=steps))
-    _write_frame(image_dir / f"{label}_steps.jpg", detection_steps_image(frame, steps, detection, label, ROI_SIZE))
+    for detection, frame_label in zip(detections, labels):
+        _write_frame(image_dir / f"{frame_label}_frame.jpg",
+                     draw_detection(frame, detection.box_in_frame, detection.center_in_frame, detection.confidence,
+                                    frame_label, detection.threshold, ROI_SIZE, size=DETECTION_IMAGE_SIZE, steps=steps))
+    _write_frame(image_dir / f"{label}_steps.jpg", detection_steps_image(frame, steps, detections[0], label, ROI_SIZE))
 
 def _camera_full_fov(camera) -> list[int]:
     """Camera at full field of view for detection: DETECTION_BINNING, offsets 0. Returns the ROI it took."""
@@ -288,15 +296,16 @@ def _save_in_background(path: Path, frame) -> None:
     with _pending_lock:
         _pending_saves.append(future)
 
-def _find_specimen(camera, image_dir: Path = None, label: str = "",
-                   return_frame: bool = False) -> tuple[float, list[int] | None, dict]:
+def _find_specimens(camera, image_dir: Path = None, label: str = "", return_frame: bool = False,
+                    specimens: int = 1) -> list[tuple[float, list[int] | None, dict]]:
     """
-    Grabs a full-FOV frame (binned DETECTION_BINNING) and finds the specimen with SpecimenDetection.locate_specimen.
-    Returns (confidence, ROI of ROI_SIZE x ROI_SIZE centered on it, details for the log; details["passed"]
-    says if it was found). The detection's coordinates and the ROI are in full-resolution (sensor) pixels.
-    Confidence 0 = no usable frame. If image_dir is given, the detection images are saved
-    there in the background as <label>_frame.jpg and <label>_steps.jpg.
-    return_frame: the grabbed frame is also given in details["frame"] (take it out before logging).
+    Grabs a full-FOV frame (binned DETECTION_BINNING) and finds `specimens` specimens in it with
+    SpecimenDetection.locate_specimen. Returns one (confidence, ROI of ROI_SIZE x ROI_SIZE centered on it,
+    details for the log; details["passed"] says if it was found) per specimen, best first. The detections'
+    coordinates and the ROIs are in full-resolution (sensor) pixels. Confidence 0 = no usable frame.
+    If image_dir is given, the detection images are saved there in the background: <label>_frame.jpg and
+    <label>_steps.jpg (1 specimen), or <label>_S1_frame.jpg, <label>_S2_frame.jpg... and <label>_steps.jpg.
+    return_frame: the grabbed frame is also given in the first details["frame"] (take it out before logging).
     """
     frame = camera.get_frame()
     expected = (SENSOR_HEIGHT // DETECTION_BINNING, SENSOR_WIDTH // DETECTION_BINNING)
@@ -304,24 +313,35 @@ def _find_specimen(camera, image_dir: Path = None, label: str = "",
         # e.g. a frame still at the specimen ROI: detecting on it would give wrong coordinates
         shape = None if frame is None else list(frame.shape[:2])
         print(f"No full-FOV frame received from the camera (expected {list(expected)}, got {shape})")
-        return 0.0, None, {"confidence": 0.0, "passed": False,
-                           "error": f"no full-FOV frame (expected {list(expected)}, got {shape})"}
+        return [(0.0, None, {"confidence": 0.0, "passed": False,
+                             "error": f"no full-FOV frame (expected {list(expected)}, got {shape})"})
+                for _ in range(specimens)]
 
     steps = {}
-    detection = locate_specimen(frame, steps, DETECTION_CONFIDENCE)
-    center = detection.center
-    roi = _valid_roi((center[0] - ROI_SIZE // 2, center[1] - ROI_SIZE // 2, ROI_SIZE, ROI_SIZE))
-    details = detection.to_log()
-    details["roi"] = roi
+    detections = locate_specimen(frame, steps, DETECTION_CONFIDENCE, specimens=specimens)
+    labels = [label] if specimens == 1 else [f"{label}_S{d.specimen}" for d in detections]
+    results = []
+    for detection, frame_label in zip(detections, labels):
+        center = detection.center
+        roi = _valid_roi((center[0] - ROI_SIZE // 2, center[1] - ROI_SIZE // 2, ROI_SIZE, ROI_SIZE))
+        details = detection.to_log()
+        details["roi"] = roi
+        if image_dir is not None:
+            details["images"] = [f"{frame_label}_frame.jpg", f"{label}_steps.jpg"]
+        results.append((detection.confidence, roi, details))
     if return_frame:
-        details["frame"] = frame
+        results[0][2]["frame"] = frame
     if image_dir is not None:
-        # Drawing the grid takes time, so it's done by the saver threads; frame copied, the camera reuses it
-        future = _save_pool.submit(_save_detection_images, frame.copy(), steps, detection, label, image_dir)
+        # Drawing takes time, so it's done by the saver threads; frame copied, the camera reuses it
+        future = _save_pool.submit(_save_detection_images, frame.copy(), steps, detections, labels, label, image_dir)
         with _pending_lock:
             _pending_saves.append(future)
-        details["images"] = [f"{label}_frame.jpg", f"{label}_steps.jpg"]
-    return detection.confidence, roi, details
+    return results
+
+def _find_specimen(camera, image_dir: Path = None, label: str = "",
+                   return_frame: bool = False) -> tuple[float, list[int] | None, dict]:
+    """_find_specimens for 1 specimen (the best): (confidence, ROI, details)."""
+    return _find_specimens(camera, image_dir, label, return_frame)[0]
 
 
 # =====================================================================================
@@ -568,8 +588,14 @@ def _write_summary_txt(path: Path, log: dict) -> None:
               f"{'planned':>9}{'frames':>8}{'fps':>7}{'kept':>6}{'slices':>8}  result"]
     for well in run["order"]:
         w = log["wells"].get(str(well), {})
-        # Dual camera: one row per camera (same moves: step 2 / step 3 times shared; front and back: per camera)
-        rows = [(f"{well} {name}", w.get(name, {})) for name in run["cameras"]] if "cameras" in run else [(well, w)]
+        # Dual camera: one row per camera (same moves: step 2 / step 3 times shared; front and back: per camera).
+        # Several specimens per well: one row per specimen ("12 S2" = well 12, specimen 2; step 2 shared)
+        if "cameras" in run:
+            rows = [(f"{well} {name}", w.get(name, {})) for name in run["cameras"]]
+        elif "specimens" in run:
+            rows = [(f"{well} {name.replace('Specimen ', 'S')}", w.get(name, {})) for name in run["specimens"]]
+        else:
+            rows = [(well, w)]
         for title, c in rows:
             s3 = {**w.get("step3", {}), **c.get("step3", {})} if c is w or "step3" in c else {}   # not swept: no times
             s2, f = {**w.get("step2", {}), **c.get("step2", {})}, c.get("filter", {})
@@ -580,7 +606,8 @@ def _write_summary_txt(path: Path, log: dict) -> None:
 
     lines += ["", "DETECTIONS"]
     for d in log["detections"]:
-        lines.append(f"  step {d['step']} well {d['well']}{' ' + d['camera'] if 'camera' in d else ''} Z {d['z_mm']:.3f} mm: confidence {d['confidence']}"
+        specimen = f" S{d['specimen']}" if "specimens" in run and "specimen" in d else ""
+        lines.append(f"  step {d['step']} well {d['well']}{specimen}{' ' + d['camera'] if 'camera' in d else ''} Z {d['z_mm']:.3f} mm: confidence {d['confidence']}"
                      f" ({'found' if d['passed'] else 'NOT found'}), center {d.get('center_px')}, "
                      f"ROI {d.get('roi')}, {d.get('detect_ms')} ms" + (f", {d['error']}" if "error" in d else ""))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -671,9 +698,9 @@ def _prepare(run: _Run) -> None:
     log["run"]["start_position_mm"] = {"x": x_motor.get_position(), "y": y_motor.get_position(),
                                        "z": run.z_motor.get_position()}
     positions = {name: {str(i + 1): list(xy) for i, xy in enumerate(dish.well)} for name, dish in run.dishes.items()}
-    log["run"]["well_positions_mm"] = positions["Frontal"] if len(positions) == 1 else positions
+    log["run"]["well_positions_mm"] = next(iter(positions.values())) if len(positions) == 1 else positions
     focus = {name: dish.focus_position for name, dish in run.dishes.items()}       # from config.json
-    log["run"]["focus_position_mm"] = focus["Frontal"] if len(focus) == 1 else focus
+    log["run"]["focus_position_mm"] = next(iter(focus.values())) if len(focus) == 1 else focus
 
     # XY velocity and acceleration for the whole routine (the original ones are restored at the end)
     run.original_xy = (x_motor.get_max_speed(), y_motor.get_max_speed(),
@@ -874,17 +901,26 @@ def _locate_specimen(run: _Run, well: int, base_focus: float, name: str = None) 
     return found_roi
 
 def _sweep_well(run: _Run, well: int, roi: list[int], sweep_start: float, sweep_end: float,
-                move_xy: bool, name: str = None) -> bool:
+                move_xy: bool, name: str = None, specimen: int = None) -> bool:
     """
     Step 3 for one well: (XY to the well if move_xy), Z to sweep_start, ROI on the specimen,
     SWEEP_PIXEL_FORMAT, then sweeps to sweep_end while the frames are captured and saved in Well_x.
     The camera is left at the ROI and the sweep format. Returns True if swept (False: logged as skipped).
     name: None = frontal camera and front dish; a camera name = that camera in its own dish (see _side).
+    specimen: None = 1 specimen per well; a number (several specimens per well) = this sweep is that
+    specimen's: saved in Run_x/Specimen_<n>/Well_x, logged in the well's "Specimen <n>" and Log/Specimen_<n>.
     """
     culture, z_motor, log = run.culture, run.z_motor, run.log
     side = _side(run, well, name)
     camera, w = side.camera, side.entry
-    well_dir = side.out_dir / f"Well_{well}"
+    well_dir, log_dir, key, tag, swept_list = (side.out_dir / f"Well_{well}", side.log_dir, side.key, side.tag,
+                                               side.swept)
+    if specimen is not None:
+        part = f"Specimen {specimen}"
+        w = w.setdefault(part, {})
+        well_dir = side.out_dir / f"Specimen_{specimen}" / f"Well_{well}"
+        log_dir = side.log_dir / f"Specimen_{specimen}"
+        key, tag, swept_list = f"{key} {part}", f"{tag} specimen {specimen}", side.swept[part]
     s3 = w["step3"] = {}
     t_well = perf_counter()
     try:
@@ -921,18 +957,18 @@ def _sweep_well(run: _Run, well: int, roi: list[int], sweep_start: float, sweep_
             stop_event.set()
             capture_thread.join()
         s3["z_after_mm"] = round(z_motor.get_position(), 5)
-        run.sweeps.append({"sweep": sweep, "records": records, "well_dir": well_dir,
-                           "entry": w, "log_dir": side.log_dir, "name": f"{side.label}Well_{well}"})
+        run.sweeps.append({"sweep": sweep, "records": records, "well_dir": well_dir, "entry": w, "log_dir": log_dir,
+                           "name": f"{side.label}Well_{well}" + (f" specimen {specimen}" if specimen else "")})
         s3.update(sweep_mm=[round(sweep.start, 5), round(sweep.end, 5)], sweep_planned_s=round(sweep.duration, 4),
                   **_frame_stats(records, sweep, s3["camera"].get("framerate")))
-        side.swept.append(well)
+        swept_list.append(well)
         w["result"] = "swept"
-        print(f"Well {well}{side.tag}: swept {sweep_start:.3f} -> {sweep_end:.3f} mm, {len(records)} frames, "
+        print(f"Well {well}{tag}: swept {sweep_start:.3f} -> {sweep_end:.3f} mm, {len(records)} frames, "
               f"{s3['real_fps']} fps, largest gap {s3['largest_gap_ms']} ms")
         swept = True
     except Exception as e:
-        _log_error(log, f"Step 3, well {well}{side.tag}", e)
-        log["run"]["skipped"][side.key] = f"error in step 3: {e!r}"
+        _log_error(log, f"Step 3, well {well}{tag}", e)
+        log["run"]["skipped"][key] = f"error in step 3: {e!r}"
         w["result"] = "skipped: error in step 3"
         swept = False
     s3["total_s"] = _since(t_well)
@@ -1039,7 +1075,7 @@ def _finish(run: _Run) -> None:
 
 
 # =====================================================================================
-# Routine Single camera
+# Routine Single camera, one specimen
 # =====================================================================================
 
 def routine_two_passes(culture: C_Culture, specified_wells: list[int] = None):
@@ -1148,6 +1184,160 @@ def routine_one_pass(culture: C_Culture, specified_wells: list[int] = None):
             print(f"Well {well}: {w['step2_plus_step3_s']:.2f} s")
 
         run.times["wells_total_s"] = _since(t_wells)
+        run.times["first_to_last_move_s"] = _since(run.t_first_move)
+
+    except Exception as e:
+        # Anything outside a well (camera, motors, settings): logged, then the routine stops
+        _log_error(run.log, "routine", e)
+        raise
+    finally:
+        _finish(run)
+    return run.run_dir
+
+
+# =====================================================================================
+# Routine Single camera, several specimens per well
+# =====================================================================================
+
+def _locate_specimens(run: _Run, well: int, base_focus: float, specimens: int) -> list[list[int]]:
+    """
+    Step 2 for one well with several specimens: XY to the well, then SEARCH_OFFSETS around the base focus
+    until `specimens` are found (camera at full sensor). At every Z the detection looks for `specimens`; a
+    detection that passes and is farther than its radius from every specimen already found is a new one
+    (so a specimen in focus at another Z is still found). Saves Full ROI/Well_x.png (the try that found
+    the most, then the highest confidence). Returns the ROIs found, in the order found (0 to `specimens`);
+    the ones not found are logged as skipped ("<well> Specimen <n>").
+    """
+    culture, camera, log = run.culture, run.camera, run.log
+    w = run.well_log(well)
+    s2 = w["step2"] = {"tries": [], "specimens": []}
+    found = s2["specimens"]                      # details of every specimen found: ROI, center, radius, Z
+    t_well = perf_counter()
+    best_frame, best_score = None, (-1, -1.0)    # full-FOV frame for Full ROI/Well_x.png, (passed, confidence)
+    error = None
+    try:
+        t = perf_counter()
+        culture.move_xy_to(culture.dish_front.well[well - 1])
+        s2["xy_move_s"] = _since(t)
+
+        for offset in SEARCH_OFFSETS:
+            t_try = perf_counter()
+            z_try = base_focus + offset
+            t = perf_counter()
+            run.z_motor.move_absolute(z_try, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
+            z_move_s = _since(t)
+            sleep(SETTLE_TIME)
+            results = _find_specimens(camera, run.detection_dir, f"Step2_Well{well}_Z{z_try:.3f}",
+                                      return_frame=True, specimens=specimens)
+            frame = results[0][2].pop("frame", None)
+            score = (sum(d["passed"] for _, _, d in results), results[0][0])
+            if frame is not None and score > best_score:
+                best_frame, best_score = frame, score
+
+            for confidence, roi, details in results:
+                details.update(step=2, well=well, z_mm=z_try, offset_mm=offset, z_move_s=z_move_s,
+                               settle_s=SETTLE_TIME, total_s=_since(t_try))
+                log["detections"].append(details)
+                s2["tries"].append(details)
+                new = details["passed"] and len(found) < specimens and all(
+                    np.hypot(details["center_px"][0] - f["center_px"][0], details["center_px"][1] - f["center_px"][1])
+                    >= max(details["radius_px"], f["radius_px"]) for f in found)
+                if new:
+                    found.append({"specimen": len(found) + 1, "roi": roi, "center_px": details["center_px"],
+                                  "radius_px": details["radius_px"], "confidence": details["confidence"],
+                                  "found_at_z_mm": z_try})
+                    print(f"Well {well}: specimen {len(found)} found at Z {z_try:.3f} mm, "
+                          f"confidence {confidence:.2f}, ROI {roi}")
+            if len(found) == specimens:
+                break
+            print(f"Well {well}, Z {z_try:.3f} mm: {len(found)} of {specimens} specimens found so far")
+    except Exception as e:
+        _log_error(log, f"Step 2, well {well}", e)
+        error = e
+
+    # Specimens not found: skipped (the others are still swept)
+    for number in range(len(found) + 1, specimens + 1):
+        if error is not None:
+            reason = f"error in step 2: {error!r}"
+        else:
+            reason = f"only {len(found)} of {specimens} specimens found at the {len(SEARCH_OFFSETS)} Z tried"
+        log["run"]["skipped"][f"{well} Specimen {number}"] = reason
+        w.setdefault(f"Specimen {number}", {})["result"] = "skipped: " + (
+            "error in step 2" if error is not None else "specimen not found")
+        print(f"Well {well} specimen {number}: {reason}, skipped")
+    w["result"] = f"{len(found)} of {specimens} specimens found"
+
+    # One full-FOV image per well, found or not
+    if best_frame is not None:
+        _save_in_background(run.full_roi_dir / f"Well_{well}.png", best_frame)
+        s2["full_roi_image"] = f"{FULL_ROI_DIR_NAME}/Well_{well}.png ({best_score[0]} found)"
+    else:
+        s2["full_roi_image"] = "none: no frame was grabbed"
+        print(f"Well {well}: no full-FOV frame to save")
+    s2["total_s"] = _since(t_well)
+    return [f["roi"] for f in found]
+
+def routine_two_passes_two_specimen(culture: C_Culture, specified_wells: list[int] = None):
+    """
+    routine_two_passes with SPECIMENS_PER_WELL specimens in every well, one camera (frontal) and the front dish.
+      Step 1  Autofocus: as in routine_two_passes (on the best specimen of the first well) -> base focus.
+      Step 2  In every specified well, find SPECIMENS_PER_WELL specimens (SEARCH_OFFSETS around the base focus,
+              until all are found) and keep one ROI per specimen.
+      Step 3  Back through the wells: for every specimen found, ROI on it and one Z sweep (XY moves only
+              for the first specimen of a well). Each sweep goes the opposite way to the one before.
+      Steps 4 and 5 (filter, slices) for every specimen and well, as in routine_two_passes.
+    A specimen not found in a well is skipped; the others of that well are still swept.
+    Specimens are numbered in the order found (1 = the first one found, the best at the first Z it was seen).
+    Folders: Run_x/Specimen_1/Well_x, Run_x/Specimen_2/Well_x..., Run_x/Full ROI/Well_x.png, Log shared
+    (Log/Specimen_<n>/Wells/Well_x). ROIs of every well and specimen: summary.json "rois".
+    specified_wells: well numbers (1-12) with specimens. None = SPECIFIED_WELLS.
+    Returns the run folder.
+    """
+    specimens = SPECIMENS_PER_WELL
+    parts = [f"Specimen {number}" for number in range(1, specimens + 1)]
+    run = _Run(culture, specified_wells, f"two-pass, {specimens} specimens per well: detection in every well first, "
+                                         "then one sweep per specimen in every well")
+    run.log["run"]["specimens_per_well"] = specimens
+    run.log["run"]["specimens"] = parts
+    run.log["run"]["swept"] = {part: [] for part in parts}
+    run.log["rois"] = {}            # "well" -> [ROI of specimen 1, ROI of specimen 2...]
+    try:
+        _prepare(run)
+        base_focus = _step1_autofocus(run)
+
+        # Step 2: find the specimens in every specified well
+        print(f"\nStep 2: specimen location, {specimens} per well")
+        t_step2 = perf_counter()
+        rois = {}       # well number -> [camera ROI around each specimen found]
+        for well in run.order:
+            found = _locate_specimens(run, well, base_focus, specimens)
+            run.log["rois"][str(well)] = found
+            if found:
+                rois[well] = found
+        run.times["step2_total_s"] = _since(t_step2)
+
+        # Step 3: one sweep per specimen found, saving the frames
+        print("\nStep 3: focal plane slicing, one sweep per specimen")
+        t_step3 = perf_counter()
+        sweep_start, sweep_end = base_focus + SWEEP_DISTANCE, base_focus - SWEEP_DISTANCE
+        for well in reversed(run.order):            # backwards: starts at the well where step 2 ended
+            if well not in rois:
+                continue
+            w = run.well_log(well)
+            for number, roi in enumerate(rois[well], start=1):
+                if _sweep_well(run, well, roi, sweep_start, sweep_end, move_xy=number == 1, specimen=number):
+                    sweep_start, sweep_end = sweep_end, sweep_start   # next sweep goes the other way
+            # The pixel format changes only once in this approach, so it isn't counted per well
+            sweeps = [w[part]["step3"] for part in parts if "step3" in w.get(part, {})]
+            format_change_s = sum(s3.get("pixel_format_change_s", 0) for s3 in sweeps)
+            w["step2_plus_step3_s"] = round(w["step2"]["total_s"] + sum(s3["total_s"] for s3 in sweeps)
+                                            - format_change_s, 4)
+            if format_change_s:
+                run.times["pixel_format_to_sweep_s"] = round(format_change_s, 4)
+
+        # Back to 8 bits and full sensor after the sweeps
+        run.times["camera_back_to_detection_s"] = _camera_to_detection(run)
+        run.times["step3_total_s"] = _since(t_step3)
         run.times["first_to_last_move_s"] = _since(run.t_first_move)
 
     except Exception as e:
@@ -1389,10 +1579,12 @@ def routine_dual_camera_two_passes(culture: C_Culture, specified_wells: list[int
         _finish(run)
     return run.run_dir
 
-def routine_dual_camera_two_passes_front_and_back(culture: C_Culture, specified_wells: list[int] = None):
+def routine_dual_camera_two_passes_front_and_back(culture: C_Culture, specified_wells: list[int] = None,
+                                                  dishes: str = None):
     """
-    routine_two_passes with both cameras, each in its own dish (DUAL_DISHES: culture.dish_front for the frontal
-    camera, culture.dish_back for the backward one). Every step is done twice, front dish first, then back dish:
+    routine_two_passes in the front dish, the back dish or both, each dish with its own camera and positions
+    (DUAL_DISHES: culture.dish_front for the frontal camera, culture.dish_back for the backward one).
+    With one dish, only its steps are done. With both, every step is done twice, front dish first, then back dish:
       Step 1  Autofocus in the first well: front dish (frontal camera) -> front base focus, then back dish
               (backward camera) -> back base focus.
       Step 2  In every specified well: front dish, find the specimen and keep its ROI, then back dish, same.
@@ -1405,17 +1597,27 @@ def routine_dual_camera_two_passes_front_and_back(culture: C_Culture, specified_
     (Log/Detection/<Camera>, Log/Autofocus/<Camera>, Log/<Camera>/Wells/Well_x).
     summary.json: "rois" (every well and camera), base_focus_mm and autofocus per camera.
     specified_wells: well numbers (1-12) with a specimen in either dish. None = SPECIFIED_WELLS.
+    dishes: "front", "back" or "both". None = DISHES. Only the cameras of those dishes are used.
     Returns the run folder.
     """
-    cameras = {name: getattr(culture, attribute) for name, attribute in DUAL_CAMERAS.items()}
+    dishes = DISHES if dishes is None else dishes
+    if dishes not in DISH_CAMERAS:
+        raise ValueError(f"dishes must be one of {list(DISH_CAMERAS)}, not {dishes!r}")
+    cameras = {name: getattr(culture, DUAL_CAMERAS[name]) for name in DISH_CAMERAS[dishes]}
     missing = [name for name, camera in cameras.items() if camera is None]
     if missing:
         raise ValueError(f"Camera(s) not connected: {missing} (check their cam_id in config.json)")
 
-    run = _Run(culture, specified_wells, "dual camera, two-pass, front and back: every step in the front dish "
-                                         "with the frontal camera, then in the back dish with the backward camera")
+    if dishes == "both":
+        approach = ("dual camera, two-pass, front and back: every step in the front dish "
+                    "with the frontal camera, then in the back dish with the backward camera")
+    else:
+        approach = f"two-pass, {dishes} dish only, with the {DISH_CAMERAS[dishes][0].lower()} camera"
+    run = _Run(culture, specified_wells, approach)
     run.cameras = cameras
-    run.dishes = {name: getattr(culture, attribute) for name, attribute in DUAL_DISHES.items()}
+    run.dishes = {name: getattr(culture, DUAL_DISHES[name]) for name in cameras}
+    run.log["run"]["dishes"] = dishes
+    dish_order = "front dish then back dish" if dishes == "both" else f"{dishes} dish"
     run.log["run"]["cameras"] = list(cameras)
     run.log["run"]["swept"] = {name: [] for name in cameras}
     run.log["run"]["base_focus_mm"] = {}
@@ -1423,7 +1625,7 @@ def routine_dual_camera_two_passes_front_and_back(culture: C_Culture, specified_
     try:
         _prepare(run)
 
-        # Step 1: autofocus in the first well, front dish then back dish
+        # Step 1: autofocus in the first well of every dish of the run (both: front dish then back dish)
         t_step1 = perf_counter()
         base_focus = {}             # camera name -> base focus of its dish
         for name in cameras:
@@ -1431,7 +1633,7 @@ def routine_dual_camera_two_passes_front_and_back(culture: C_Culture, specified_
         run.times["step1_total_s"] = _since(t_step1)
 
         # Step 2: in every specified well, front dish then back dish
-        print("\nStep 2: specimen location, front dish then back dish in every well")
+        print(f"\nStep 2: specimen location, {dish_order} in every well")
         t_step2 = perf_counter()
         rois = {}       # well number -> {camera name: camera ROI around its specimen}
         for well in run.order:
@@ -1446,7 +1648,7 @@ def routine_dual_camera_two_passes_front_and_back(culture: C_Culture, specified_
         run.times["step2_total_s"] = _since(t_step2)
 
         # Step 3: in every well with a specimen, front dish sweep then back dish sweep
-        print("\nStep 3: focal plane slicing, front dish then back dish in every well")
+        print(f"\nStep 3: focal plane slicing, {dish_order} in every well")
         t_step3 = perf_counter()
         downward = True             # first sweep goes from base focus + SWEEP_DISTANCE down; then it alternates
         for well in reversed(run.order):            # backwards: starts at the well where step 2 ended

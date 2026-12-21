@@ -27,12 +27,13 @@ moved here once they work better; the tools to test them on image folders (test_
 compare_resolutions, bin_dataset) are in Tests.py.
 
 API (what Routine.py and CultureTest.py use):
-  locate_specimen(frame)           -> Detection: found or not, confidence, center / box in sensor
-                                      pixels (and in the frame's pixels), and Detection.to_log()
+  locate_specimen(frame, specimens=1) -> list of `specimens` Detections, best first: found or not,
+                                      confidence, center / box in sensor pixels (and in the frame's
+                                      pixels), and Detection.to_log()
   draw_detection(frame, ...)       -> the frame with the detection drawn (for the log)
   detection_steps_image(frame, ...)-> one image with what every stage did (for the log)
-The method itself: detect_specimen(image, steps) -> (box, center, confidence) in pixels of the
-image given; to_full_res converts a binned frame's result to sensor pixels.
+The method itself: detect_specimen(image, steps, specimens=1) -> list of (box, center, confidence) in
+pixels of the image given; to_full_res converts a binned frame's result to sensor pixels.
 """
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,14 +108,14 @@ def settings_for(image: np.ndarray) -> DetectionSettings:
     width = image.shape[1]
     best = min(SETTINGS, key=lambda s: abs(np.log(width / s.input_size)))
     if abs(width / best.input_size - 1) > 0.1:
-        raise ValueError(f"No detection settings for {width} px wide images "
+        raise ValueError(f"No detection settings for {width}0 px wide images "
                          f"(have {[s.input_size for s in SETTINGS]})")
     return best
 
 def to_full_res(box, center, settings: DetectionSettings):
     """Box and center of a binned frame -> sensor (binning 1) pixels."""
     b = settings.binning
-    pix = lambda v: (v + 0.5) * b - 0.5           # center of a binned pixel in sensor pixels
+    pix = lambda v: (v + 0.5) * b - 0.5           # center of a binned pi1xel in sensor pixels
     x, y, w, h = box
     return ((int(round(pix(x - 0.5) + 0.5)), int(round(pix(y - 0.5) + 0.5)),
              int(round(w * b)), int(round(h * b))),
@@ -257,18 +258,23 @@ def _fit_outline(cx: float, cy: float, strength: np.ndarray, radius: np.ndarray,
 
 
 # Proper task
-def detect_specimen(image: np.ndarray, steps: dict = None, settings: DetectionSettings = None):
+def detect_specimen(image: np.ndarray, steps: dict = None, settings: DetectionSettings = None,
+                    specimens: int = 1) -> list:
     """
-    Finds the oocyte / embryo in a single full-FOV frame (gray or BGR), 4512 or 1128 px wide.
+    Finds the oocyte(s) / embryo(s) in a single full-FOV frame (gray or BGR), 4512 or 1128 px wide.
     settings: None = FULL_RES or BINNED depending on the image width.
+    specimens: how many to look for. The best `specimens` verified candidates are taken; a candidate
+    centered within min_radius of one already taken is the same specimen, so it's skipped.
 
-    Returns (box, center, confidence):
+    Returns a list of `specimens` (box, center, confidence), best first:
       box        = (x, y, w, h) around the specimen's outline, in pixels of this image
       center     = (x, y) of the middle of the specimen, in pixels of this image
                    (center the ROI here; to_full_res converts a binned frame's result)
       confidence = median contrast of the outline over all directions, in noise units;
                    below settings.confidence_thresh means "no specimen found"
-    If steps is a dict, the intermediate results are stored in it (for debugging).
+    If there are fewer candidates than specimens, the missing ones are (0, 0, 0, 0), frame center, 0.
+    If steps is a dict, the intermediate results are stored in it (for debugging): "outline" and
+    "circle" are the best one's, "specimens" has the box / center / confidence / circle / outline of each.
     """
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
     cfg = settings or settings_for(gray)
@@ -295,28 +301,37 @@ def detect_specimen(image: np.ndarray, steps: dict = None, settings: DetectionSe
                 cx, cy, score, strength, radius = fx, fy, score2, strength2, radius2
         results.append((score, cx, cy, strength, radius))
 
-    if steps is not None:
-        steps["settings"] = cfg
-    if not results:
-        if steps is not None:
-            steps.update(verified=[], outline=np.empty((0, 2)), circle=(w_img / 2, h_img / 2, 0.0),
-                         noise=noise, runner_up=0.0)
-        return (0, 0, 0, 0), (w_img // 2, h_img // 2), 0.0
     results.sort(key=lambda r: r[0], reverse=True)
-    score, cx, cy, strength, radius = results[0]
-    fx, fy, fr, outline = _fit_outline(cx, cy, strength, radius, cfg)
 
-    # Box: around the outline points (follows non-round shapes), clipped to the frame
-    x0, y0 = np.clip(outline.min(axis=0), 0, [w_img, h_img])
-    x1, y1 = np.clip(outline.max(axis=0), 0, [w_img, h_img])
-    box = (int(round(x0)), int(round(y0)), int(round(x1 - x0)), int(round(y1 - y0)))
-    center = (int(round(np.clip(fx, 0, w_img - 1))), int(round(np.clip(fy, 0, h_img - 1))))
+    # The best `specimens` results, skipping any centered on one already picked (same specimen)
+    picked = []                         # indices into results
+    for i, (_, cx, cy, _, _) in enumerate(results):
+        if len(picked) == specimens:
+            break
+        if all(np.hypot(cx - results[j][1], cy - results[j][2]) >= cfg.min_radius for j in picked):
+            picked.append(i)
+
+    found = []
+    for i in picked:
+        score, cx, cy, strength, radius = results[i]
+        fx, fy, fr, outline = _fit_outline(cx, cy, strength, radius, cfg)
+        # Box: around the outline points (follows non-round shapes), clipped to the frame
+        x0, y0 = np.clip(outline.min(axis=0), 0, [w_img, h_img])
+        x1, y1 = np.clip(outline.max(axis=0), 0, [w_img, h_img])
+        found.append({"box": (int(round(x0)), int(round(y0)), int(round(x1 - x0)), int(round(y1 - y0))),
+                      "center": (int(round(np.clip(fx, 0, w_img - 1))), int(round(np.clip(fy, 0, h_img - 1)))),
+                      "confidence": float(score), "circle": (fx, fy, fr), "outline": outline})
+    # Fewer candidates than specimens: the missing ones are "not found"
+    while len(found) < specimens:
+        found.append({"box": (0, 0, 0, 0), "center": (w_img // 2, h_img // 2), "confidence": 0.0,
+                      "circle": (w_img / 2, h_img / 2, 0.0), "outline": np.empty((0, 2))})
 
     if steps is not None:
-        steps.update(verified=[(float(r[0]), float(r[1]), float(r[2])) for r in results],
-                     outline=outline, circle=(fx, fy, fr), noise=noise,
-                     runner_up=float(results[1][0]) if len(results) > 1 else 0.0)
-    return box, center, float(score)
+        not_picked = [r[0] for i, r in enumerate(results) if i not in picked]
+        steps.update(settings=cfg, verified=[(float(r[0]), float(r[1]), float(r[2])) for r in results],
+                     picked=picked, specimens=found, outline=found[0]["outline"], circle=found[0]["circle"],
+                     noise=noise, runner_up=float(not_picked[0]) if not_picked else 0.0)
+    return [(f["box"], f["center"], f["confidence"]) for f in found]
 
 
 # Display
@@ -349,12 +364,18 @@ def draw_detection(image: np.ndarray, box, center, confidence: float, label: str
     line = max(1, s(12 * u))
 
     if steps is not None:
-        for score, x, y in steps.get("verified", [])[1:]:
+        picked = steps.get("picked", [0])
+        for i, (score, x, y) in enumerate(steps.get("verified", [])):
+            if i in picked:             # the specimen(s) taken: drawn below, not as rejected
+                continue
             cv2.circle(annotated, (s(x), s(y)), max(2, s(60 * u)), (160, 160, 160), max(1, s(6 * u)))
             cv2.putText(annotated, f"{score:.0f}", (s(x + 70 * u), s(y)), cv2.FONT_HERSHEY_SIMPLEX,
                         max(0.3, 2.5 * u * factor), (160, 160, 160), max(1, s(6 * u)))
-        for x, y in steps.get("outline", []):
-            cv2.circle(annotated, (s(x), s(y)), max(1, s(10 * u)), (0, 255, 255), -1)
+        # Outline of every specimen taken (several when looking for more than 1)
+        outlines = [f["outline"] for f in steps["specimens"]] if "specimens" in steps else [steps.get("outline", [])]
+        for outline in outlines:
+            for x, y in outline:
+                cv2.circle(annotated, (s(x), s(y)), max(1, s(10 * u)), (0, 255, 255), -1)
 
     x, y, w, h = box
     cv2.rectangle(annotated, (s(x), s(y)), (s(x + w), s(y + h)), color, line)
@@ -385,7 +406,8 @@ class Detection:
     candidates: int             # candidates from stage 1 that were verified
     settings: str               # FULL_RES or BINNED, picked from the frame width
     binning: float
-    detect_ms: float
+    detect_ms: float            # time of the whole detection (all specimens of the frame)
+    specimen: int = 1           # 1 = best of the frame, 2 = second best... (when looking for more than 1)
 
     @property
     def margin(self) -> float:
@@ -394,31 +416,38 @@ class Detection:
 
     def to_log(self) -> dict:
         """Everything as plain values, for summary.json / results.csv."""
-        return {"confidence": round(self.confidence, 3), "threshold": self.threshold, "passed": self.found,
+        return {"specimen": self.specimen,
+                "confidence": round(self.confidence, 3), "threshold": self.threshold, "passed": self.found,
                 "center_px": list(self.center), "box_px": list(self.box), "radius_px": round(self.radius, 1),
                 "runner_up": round(self.runner_up, 3), "margin": round(self.margin, 2),
                 "candidates": self.candidates, "settings": self.settings, "binning": self.binning,
                 "detect_ms": round(self.detect_ms, 1)}
 
-def locate_specimen(frame: np.ndarray, steps: dict = None, threshold: float = None) -> Detection:
+def locate_specimen(frame: np.ndarray, steps: dict = None, threshold: float = None,
+                    specimens: int = 1) -> list[Detection]:
     """
-    Finds the specimen in one full-FOV frame, full resolution (4512) or binned (1128), and gives
-    the result in sensor pixels. threshold: None = the one of the settings for this frame's width.
+    Finds the specimen(s) in one full-FOV frame, full resolution (4512) or binned (1128), and gives
+    the results in sensor pixels. threshold: None = the one of the settings for this frame's width.
+    specimens: how many to look for (default 1). Returns a list of that many Detections, best first;
+    each one has found = its own confidence >= threshold (see detect_specimen for how they're picked).
     steps: a dict to keep the intermediate results in (for detection_steps_image).
     """
     steps = {} if steps is None else steps
     t = perf_counter()
-    box, center, confidence = detect_specimen(frame, steps)
+    results = detect_specimen(frame, steps, specimens=specimens)
     detect_ms = (perf_counter() - t) * 1000
     cfg = steps["settings"]
     threshold = cfg.confidence_thresh if threshold is None else threshold
-    full_box, full_center = (box, center) if cfg.binning == 1 else to_full_res(box, center, cfg)
-    return Detection(
-        found=bool(confidence >= threshold), confidence=float(confidence), threshold=threshold,
-        center=tuple(full_center), box=tuple(full_box), center_in_frame=tuple(center), box_in_frame=tuple(box),
-        radius=float(steps["circle"][2]) * cfg.binning, runner_up=float(steps["runner_up"]),
-        candidates=len(steps.get("verified", [])), settings=cfg.name, binning=cfg.binning,
-        detect_ms=detect_ms)
+    detections = []
+    for number, ((box, center, confidence), picked) in enumerate(zip(results, steps["specimens"]), start=1):
+        full_box, full_center = (box, center) if cfg.binning == 1 else to_full_res(box, center, cfg)
+        detections.append(Detection(
+            found=bool(confidence >= threshold), confidence=float(confidence), threshold=threshold,
+            center=tuple(full_center), box=tuple(full_box), center_in_frame=tuple(center), box_in_frame=tuple(box),
+            radius=float(picked["circle"][2]) * cfg.binning, runner_up=float(steps["runner_up"]),
+            candidates=len(steps.get("verified", [])), settings=cfg.name, binning=cfg.binning,
+            detect_ms=detect_ms, specimen=number))
+    return detections
 
 
 # =====================================================================================
@@ -482,7 +511,7 @@ def detection_steps_image(frame: np.ndarray, steps: dict, detection: Detection, 
     # 4. Verified candidates
     view = cv2.resize(_to_view(gray), (tile_size, tile_size), interpolation=cv2.INTER_AREA)
     for i, (conf, x, y) in enumerate(steps.get("verified", [])):
-        c = color if i == 0 else (160, 160, 160)
+        c = color if i in steps.get("picked", [0]) else (160, 160, 160)
         cv2.circle(view, p(x, y), max(4, int(cfg.max_radius * k)), c, 1)
         cv2.putText(view, f"{conf:.1f}", (p(x, y)[0] + 6, p(x, y)[1] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.4, c, 1)
     panels.append(_panel(view, f"4 Verified (threshold {detection.threshold})", tile_size))
