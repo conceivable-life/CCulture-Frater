@@ -48,9 +48,10 @@ Z_TRAVEL_VELOCITY = 50          # mm/s, every Z move that isn't a sweep
 Z_TRAVEL_ACCELERATION = 500     # mm/s^2, every Z move that isn't a sweep
 
 # Step 1: autofocus
-FOCUS_POSITION = 12.88                          # mm, default focus; used as the base if no specimen is found
+#   The default focus of each dish (its "focus position", used as the base if no specimen is found) is in
+#   config.json: front_dish_focus_position_z / back_dish_focus_position_z (culture.dish_front / dish_back)
 SEARCH_OFFSETS = [0, 0.15, -0.15, 0.30, -0.30]  # mm, Z offsets tried in this order until the specimen is found:
-                                                # from FOCUS_POSITION in step 1, from the base focus in step 2
+                                                # from the dish's focus position in step 1, from the base focus in step 2
 AUTOFOCUS_DISTANCE = 0.30                       # mm, the sweep goes from found Z + this to found Z - this
 AUTOFOCUS_VELOCITY = 0.15                        # mm/s
 AUTOFOCUS_ACCELERATION = 1.0                    # mm/s^2
@@ -671,6 +672,8 @@ def _prepare(run: _Run) -> None:
                                        "z": run.z_motor.get_position()}
     positions = {name: {str(i + 1): list(xy) for i, xy in enumerate(dish.well)} for name, dish in run.dishes.items()}
     log["run"]["well_positions_mm"] = positions["Frontal"] if len(positions) == 1 else positions
+    focus = {name: dish.focus_position for name, dish in run.dishes.items()}       # from config.json
+    log["run"]["focus_position_mm"] = focus["Frontal"] if len(focus) == 1 else focus
 
     # XY velocity and acceleration for the whole routine (the original ones are restored at the end)
     run.original_xy = (x_motor.get_max_speed(), y_motor.get_max_speed(),
@@ -692,8 +695,9 @@ def _prepare(run: _Run) -> None:
 
 def _step1_autofocus(run: _Run, name: str = None) -> float:
     """
-    Step 1: in the first well, finds the specimen (SEARCH_OFFSETS around FOCUS_POSITION), puts the ROI
-    on it and autofocuses. Returns the base focus (FOCUS_POSITION if the specimen isn't found or it fails).
+    Step 1: in the first well, finds the specimen (SEARCH_OFFSETS around the dish's focus position, from
+    config.json), puts the ROI on it and autofocuses. Returns the base focus (the dish's focus position if
+    the specimen isn't found or it fails).
     Ends with the camera back at full sensor.
     name: None = frontal camera and front dish; a camera name = that camera, in its own dish (see _side),
     logged in log["autofocus"][name] and Log/Autofocus/<name>.
@@ -711,12 +715,14 @@ def _step1_autofocus(run: _Run, name: str = None) -> float:
     t_step1 = perf_counter()
     if run.t_first_move is None:
         run.t_first_move = t_step1
+    focus_position = side.dish.focus_position       # config.json: front_ / back_dish_focus_position_z
     af["well"] = first
+    af["focus_position_mm"] = focus_position
     af["tries"] = []
-    base_focus = FOCUS_POSITION
+    base_focus = focus_position
     try:
         t = perf_counter()
-        z_motor.move_absolute(FOCUS_POSITION, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
+        z_motor.move_absolute(focus_position, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
         move_times["initial_z_move_s"] = _since(t)
         t = perf_counter()
         culture.move_xy_to(side.dish.well[first - 1])
@@ -726,7 +732,7 @@ def _step1_autofocus(run: _Run, name: str = None) -> float:
         found_z, found_roi = None, None
         for offset in SEARCH_OFFSETS:
             t_try = perf_counter()
-            z_try = FOCUS_POSITION + offset
+            z_try = focus_position + offset
             z_motor.move_absolute(z_try, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
             sleep(SETTLE_TIME)
             confidence, roi, details = _find_specimen(camera, side.detection_dir,
@@ -743,7 +749,7 @@ def _step1_autofocus(run: _Run, name: str = None) -> float:
                 break
 
         if found_z is None:
-            af["result"] = "no specimen found at any Z tried, base focus = FOCUS_POSITION"
+            af["result"] = "no specimen found at any Z tried, base focus = the dish's focus position"
             print(f"No specimen found in well {first}{side.tag}, base focus = default {base_focus:.4f} mm")
         else:
             # ROI on the specimen, then sweep found Z +/- AUTOFOCUS_DISTANCE and go to the best focus
@@ -787,8 +793,8 @@ def _step1_autofocus(run: _Run, name: str = None) -> float:
             print(f"Base focus{side.tag} = {base_focus:.4f} mm")
     except Exception as e:
         _log_error(log, f"Step 1 (autofocus){side.tag}", e)
-        base_focus = FOCUS_POSITION
-        af["result"] = f"error, base focus = FOCUS_POSITION: {e!r}"
+        base_focus = focus_position
+        af["result"] = f"error, base focus = the dish's focus position: {e!r}"
         _camera_full_fov(camera)
     if name is None:
         log["run"]["base_focus_mm"] = round(base_focus, 5)

@@ -101,11 +101,13 @@ class Dish:
     Args:
         origin_position (list): The origin point [x, y] of well 1 (nominal).
         spacing (float): The spacing between wells in mm.
+        focus_position (float): Z (mm) where this dish is in focus (default focus of the routines).
     """
-    
-    def __init__(self, origin_well_position: list, spacing: float):
+
+    def __init__(self, origin_well_position: list, spacing: float, focus_position: float = None):
 
         self.origin_well_position = origin_well_position
+        self.focus_position = focus_position
         self.layout = [
             [2, 0], [1, 0], [3, 1], [2, 1],
             [1, 1], [0, 1], [3, 2], [2, 2],
