@@ -2,10 +2,12 @@ Culture features:
     - 2 embryos in well 35mm
     - 2 embryos in well 60mm
     - D4 and D5 embryos
-    - (OPTIONAL) same FOV for embryo in different dishes
+    - (OPTIONAL) check fps with ROI of 570x570, 640x640 and 1024x1024
+    - (OPTIONAL) Get adaptable ROI
 
 HOY:
+    - Obtener posiciones XYZ de dish 1 y 2
+    - Probar dual camera two passes front and back para embryos (checar pozos)
     - Probar multiple ROIs (Tests.py)
-    - Embryos D5 dual camera (checar que pozos)
-    - Test multiple ROIs (checar que pozos)
+    - Probar multiple ROIs con ovulos (checar que pozos)
 
