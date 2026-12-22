@@ -961,6 +961,11 @@ class CameraAlvium():
         """Regions the camera took, [[width, height, offset_x, offset_y], ...] in sensor pixels, or None."""
         return None if self._multi_regions is None else [list(r) for r in self._multi_regions]
 
+    @property
+    def can_split_frame(self) -> bool:
+        """True if split_frame works for the current regions (the merged frame has the expected size)."""
+        return self._multi_layout is not None
+
     @staticmethod
     def _set_switch(feat, on: bool) -> None:
         """Sets an on/off feature, whether the camera has it as a Boolean or as an On / Off enumeration."""

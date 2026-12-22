@@ -65,7 +65,8 @@ DETECTION_PIXEL_FORMAT = PixelFormat.Mono8  # format of every frame outside the 
 FULL_ROI_DIR_NAME = "Full ROI"  # Run_x/Full ROI/Well_x.png: one full-FOV 8-bit image (binned) per specified well,
                                 # found or not (the try that found the specimen, else the best try)
 SPECIMENS_PER_WELL = 2          # routine_two_passes_two_specimen: specimens looked for in every well, each
-                                # with its own ROI and sweep (every other routine looks for 1)
+                                # with its own ROI, all in the same sweep (every other routine looks for 1).
+                                # The camera's multiple ROI takes up to 4
 
 # Step 3: focal plane slicing
 SWEEP_DISTANCE = 0.45           # mm, each sweep goes between base focus + this and base focus - this
@@ -125,11 +126,13 @@ _pending_saves = []             # futures of the frames not yet confirmed saved
 _pending_lock = Lock()
 _detection_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="detection")   # both cameras at once
 
-def _capture_frames(camera, stop_event: Event, fps: float, save_dir: Path, records: list) -> None:
+def _capture_frames(camera, stop_event: Event, fps: float, save_dirs: list, records: list, cut=None) -> None:
     """
     Grabs frames at the given rate until stop_event is set, then queues them to be saved.
     Each frame is named with the date and time it was grabbed (e.g. 20261209_153012_123456.png)
     and (perf_counter time, path) is added to records, to know its Z later.
+    save_dirs / records: one folder and one list per image of the frame. cut = function that cuts a frame
+    into those images (several specimens in one frame); None = the whole frame is the only image.
     """
     frames = []
     period = 1 / fps
@@ -142,7 +145,7 @@ def _capture_frames(camera, stop_event: Event, fps: float, save_dir: Path, recor
         # Skip repeats: the camera returns the same frame until a new one arrives
         if frame is not None and frame is not last_frame:
             last_frame = frame
-            frames.append((timestamp, frame.copy()))    # copy, the camera reuses its buffers
+            frames.append((timestamp, cut(frame) if cut else [frame.copy()]))   # copies, the camera reuses its buffers
 
         # Sleep 1/fps, discounting the time spent grabbing, so the rate stays at fps
         next_time += period
@@ -150,13 +153,14 @@ def _capture_frames(camera, stop_event: Event, fps: float, save_dir: Path, recor
 
     # Name every frame with the date and time it was grabbed, from its perf_counter time
     clock_date, clock_perf = datetime.now(), perf_counter()
-    jobs = []
-    for timestamp, frame in frames:
-        name = (clock_date + timedelta(seconds=timestamp - clock_perf)).strftime("%Y%m%d_%H%M%S_%f")
-        path = save_dir / f"{name}.png"
-        records.append((timestamp, path))
-        jobs.append((path, frame))
-    _save_frames_in_background(jobs, save_dir)
+    for i, save_dir in enumerate(save_dirs):
+        jobs = []
+        for timestamp, images in frames:
+            name = (clock_date + timedelta(seconds=timestamp - clock_perf)).strftime("%Y%m%d_%H%M%S_%f")
+            path = save_dir / f"{name}.png"
+            records[i].append((timestamp, path))
+            jobs.append((path, images[i]))
+        _save_frames_in_background(jobs, save_dir)
 
 def _write_frame(path: Path, frame) -> None:
     """
@@ -221,16 +225,19 @@ def wait_for_saves() -> int:
     print(f"All frames saved ({perf_counter() - t_start:.2f} s waiting), {len(failed)} failed")
     return len(failed)
 
-def start_capture_of_frames(camera, fps: float, save_dir: Path) -> tuple[Thread, Event, list]:
+def start_capture_of_frames(camera, fps: float, save_dir, cut=None) -> tuple[Thread, Event, list]:
     """
     Starts the capture thread. Call stop_event.set() and capture_thread.join() to stop it;
     after that, records holds (perf_counter time, path) for every frame, in time order.
+    cut: function that cuts each frame into several images; save_dir is then a list with the folder of each
+    image, and records a list with the records of each image.
     """
     stop_event = Event()
-    records = []
-    capture_thread = Thread(target=_capture_frames, args=(camera, stop_event, fps, save_dir, records), daemon=False)
+    save_dirs = save_dir if cut else [save_dir]
+    records = [[] for _ in save_dirs]
+    capture_thread = Thread(target=_capture_frames, args=(camera, stop_event, fps, save_dirs, records, cut), daemon=False)
     capture_thread.start()
-    return capture_thread, stop_event, records
+    return capture_thread, stop_event, records if cut else records[0]
 
 
 # =====================================================================================
@@ -288,6 +295,40 @@ def _camera_on_specimen(camera, roi: list[int]) -> list[int]:
     pixels (what _find_specimen gives), converted here to SWEEP_BINNING pixels. Returns the ROI it took.
     """
     return camera.set_binning_and_roi(SWEEP_BINNING, [v // SWEEP_BINNING for v in roi])
+
+def _camera_on_specimens(camera, rois: list) -> tuple:
+    """
+    Camera on every specimen of a well at the same time, at full resolution (binning 1). Returns (cut, mode,
+    ROIs taken): cut(frame) gives one image per ROI, in the same order. mode is one of:
+      "single ROI"    only 1 specimen: normal ROI.
+      "multiple ROI"  the camera's multiple ROI (set_multi_roi), one region per specimen.
+      "shared ROI"    ROIs that overlap (multiple ROI doesn't allow it), or multiple ROI failed: one bigger
+                      ROI around all of them, each specimen cropped from it. Slower the farther apart they are.
+    """
+    if len(rois) == 1:
+        taken = camera.set_binning_and_roi(1, rois[0])
+        return (lambda frame: [frame.copy()]), "single ROI", [taken]
+
+    overlap = any(a[2] < b[2] + b[0] and b[2] < a[2] + a[0] and a[3] < b[3] + b[1] and b[3] < a[3] + a[1]
+                  for i, a in enumerate(rois) for b in rois[i + 1:])
+    if overlap:
+        print("The specimens' ROIs overlap: one shared ROI around them")
+    else:
+        try:
+            taken = camera.set_multi_roi(rois)
+            if camera.can_split_frame:
+                return camera.split_frame, "multiple ROI", taken
+            print("Multiple ROI: unexpected frame layout, one shared ROI around the specimens instead")
+        except Exception as e:
+            print(f"Multiple ROI failed ({e!r}), one shared ROI around the specimens instead")
+
+    # One ROI from the first to the last pixel of all the ROIs
+    left, top = min(r[2] for r in rois), min(r[3] for r in rois)
+    right, bottom = max(r[2] + r[0] for r in rois), max(r[3] + r[1] for r in rois)
+    _, _, x0, y0 = camera.set_binning_and_roi(1, [right - left, bottom - top, left, top])
+    def cut(frame):
+        return [frame[y - y0:y - y0 + h, x - x0:x - x0 + w].copy() for w, h, x, y in rois]
+    return cut, "shared ROI", [list(r) for r in rois]
 
 def _save_in_background(path: Path, frame) -> None:
     """Queues one frame to be saved by the saver threads (waited for by wait_for_saves)."""
@@ -901,26 +942,18 @@ def _locate_specimen(run: _Run, well: int, base_focus: float, name: str = None) 
     return found_roi
 
 def _sweep_well(run: _Run, well: int, roi: list[int], sweep_start: float, sweep_end: float,
-                move_xy: bool, name: str = None, specimen: int = None) -> bool:
+                move_xy: bool, name: str = None) -> bool:
     """
     Step 3 for one well: (XY to the well if move_xy), Z to sweep_start, ROI on the specimen,
     SWEEP_PIXEL_FORMAT, then sweeps to sweep_end while the frames are captured and saved in Well_x.
     The camera is left at the ROI and the sweep format. Returns True if swept (False: logged as skipped).
     name: None = frontal camera and front dish; a camera name = that camera in its own dish (see _side).
-    specimen: None = 1 specimen per well; a number (several specimens per well) = this sweep is that
-    specimen's: saved in Run_x/Specimen_<n>/Well_x, logged in the well's "Specimen <n>" and Log/Specimen_<n>.
     """
     culture, z_motor, log = run.culture, run.z_motor, run.log
     side = _side(run, well, name)
     camera, w = side.camera, side.entry
     well_dir, log_dir, key, tag, swept_list = (side.out_dir / f"Well_{well}", side.log_dir, side.key, side.tag,
                                                side.swept)
-    if specimen is not None:
-        part = f"Specimen {specimen}"
-        w = w.setdefault(part, {})
-        well_dir = side.out_dir / f"Specimen_{specimen}" / f"Well_{well}"
-        log_dir = side.log_dir / f"Specimen_{specimen}"
-        key, tag, swept_list = f"{key} {part}", f"{tag} specimen {specimen}", side.swept[part]
     s3 = w["step3"] = {}
     t_well = perf_counter()
     try:
@@ -958,7 +991,7 @@ def _sweep_well(run: _Run, well: int, roi: list[int], sweep_start: float, sweep_
             capture_thread.join()
         s3["z_after_mm"] = round(z_motor.get_position(), 5)
         run.sweeps.append({"sweep": sweep, "records": records, "well_dir": well_dir, "entry": w, "log_dir": log_dir,
-                           "name": f"{side.label}Well_{well}" + (f" specimen {specimen}" if specimen else "")})
+                           "name": f"{side.label}Well_{well}"})
         s3.update(sweep_mm=[round(sweep.start, 5), round(sweep.end, 5)], sweep_planned_s=round(sweep.duration, 4),
                   **_frame_stats(records, sweep, s3["camera"].get("framerate")))
         swept_list.append(well)
@@ -1277,14 +1310,84 @@ def _locate_specimens(run: _Run, well: int, base_focus: float, specimens: int) -
     s2["total_s"] = _since(t_well)
     return [f["roi"] for f in found]
 
+def _sweep_well_specimens(run: _Run, well: int, rois: list, sweep_start: float, sweep_end: float) -> bool:
+    """
+    Step 3 for one well with several specimens: XY to the well, Z to sweep_start, camera on every specimen at
+    once (_camera_on_specimens), SWEEP_PIXEL_FORMAT, then ONE Z sweep to sweep_end. Every frame is cut into one
+    image per specimen, saved in Specimen_<n>/Well_x (n = position in rois, 1 = the first).
+    The camera is left at those ROIs and the sweep format. Returns True if swept.
+    """
+    culture, camera, z_motor, log = run.culture, run.camera, run.z_motor, run.log
+    w = run.well_log(well)
+    s3 = w["step3"] = {}                                    # shared: moves, camera and the sweep
+    parts = [f"Specimen {number}" for number in range(1, len(rois) + 1)]
+    folders = [part.replace(" ", "_") for part in parts]
+    t_well = perf_counter()
+    try:
+        t = perf_counter()
+        culture.move_xy_to(culture.dish_front.well[well - 1])
+        s3["xy_move_s"] = _since(t)
+        t = perf_counter()
+        z_motor.move_absolute(sweep_start, velocity=Z_TRAVEL_VELOCITY, acceleration=Z_TRAVEL_ACCELERATION)
+        s3["z_to_start_s"] = _since(t)
+
+        t = perf_counter()
+        cut, s3["roi_mode"], taken = _camera_on_specimens(camera, rois)
+        s3["roi_change_s"] = _since(t)
+        if camera.pixel_format != SWEEP_PIXEL_FORMAT:
+            # After the ROI change, so the camera is never at full sensor in 12 bits
+            t = perf_counter()
+            camera.pixel_format = SWEEP_PIXEL_FORMAT
+            s3["pixel_format_change_s"] = _since(t)
+        sleep(SETTLE_TIME)
+        s3["camera"] = _camera_state(camera)
+        cut(camera.get_frame())         # fails here, before the sweep, if the frames can't be cut
+        s3["z_before_mm"] = round(z_motor.get_position(), 5)
+
+        # One sweep, every specimen in every frame
+        sweep = Sweep(sweep_start, sweep_end, SWEEP_VELOCITY, SWEEP_ACCELERATION)
+        well_dirs = [run.run_dir / folder / f"Well_{well}" for folder in folders]
+        capture_thread, stop_event, records = start_capture_of_frames(camera, camera.framerate, well_dirs, cut)
+        try:
+            sweep.begin()
+            z_motor.move_absolute(sweep_end, velocity=SWEEP_VELOCITY, acceleration=SWEEP_ACCELERATION)
+            s3["sweep_s"] = _since(sweep.start_time)
+        finally:
+            # Stop capturing even if the sweep fails; saving goes on in the background
+            stop_event.set()
+            capture_thread.join()
+        s3["z_after_mm"] = round(z_motor.get_position(), 5)
+        s3.update(sweep_mm=[round(sweep.start, 5), round(sweep.end, 5)], sweep_planned_s=round(sweep.duration, 4),
+                  **_frame_stats(records[0], sweep, s3["camera"].get("framerate")))   # same frames for every specimen
+
+        for part, folder, well_dir, part_records, roi in zip(parts, folders, well_dirs, records, taken):
+            c = w.setdefault(part, {})
+            c["step3"] = {"roi": roi}
+            c["result"] = "swept"
+            run.sweeps.append({"sweep": sweep, "records": part_records, "well_dir": well_dir, "entry": c,
+                               "log_dir": run.log_dir / folder, "name": f"Well_{well} {part.lower()}"})
+            log["run"]["swept"][part].append(well)
+        print(f"Well {well}: {len(rois)} specimen(s) swept together ({s3['roi_mode']}) {sweep_start:.3f} -> "
+              f"{sweep_end:.3f} mm, {s3['frames']} frames, {s3['real_fps']} fps, largest gap {s3['largest_gap_ms']} ms")
+        swept = True
+    except Exception as e:
+        _log_error(log, f"Step 3, well {well}", e)
+        for part in parts:
+            log["run"]["skipped"][f"{well} {part}"] = f"error in step 3: {e!r}"
+            w.setdefault(part, {})["result"] = "skipped: error in step 3"
+        swept = False
+    s3["total_s"] = _since(t_well)
+    return swept
+
 def routine_two_passes_two_specimen(culture: C_Culture, specified_wells: list[int] = None):
     """
     routine_two_passes with SPECIMENS_PER_WELL specimens in every well, one camera (frontal) and the front dish.
       Step 1  Autofocus: as in routine_two_passes (on the best specimen of the first well) -> base focus.
       Step 2  In every specified well, find SPECIMENS_PER_WELL specimens (SEARCH_OFFSETS around the base focus,
               until all are found) and keep one ROI per specimen.
-      Step 3  Back through the wells: for every specimen found, ROI on it and one Z sweep (XY moves only
-              for the first specimen of a well). Each sweep goes the opposite way to the one before.
+      Step 3  Back through the wells: camera on every specimen found at the same time (multiple ROI) and ONE
+              Z sweep per well. Each sweep goes the opposite way to the one before. If the ROIs overlap, or
+              multiple ROI fails, one bigger ROI around all of them is used and cropped (_camera_on_specimens).
       Steps 4 and 5 (filter, slices) for every specimen and well, as in routine_two_passes.
     A specimen not found in a well is skipped; the others of that well are still swept.
     Specimens are numbered in the order found (1 = the first one found, the best at the first Z it was seen).
@@ -1296,7 +1399,7 @@ def routine_two_passes_two_specimen(culture: C_Culture, specified_wells: list[in
     specimens = SPECIMENS_PER_WELL
     parts = [f"Specimen {number}" for number in range(1, specimens + 1)]
     run = _Run(culture, specified_wells, f"two-pass, {specimens} specimens per well: detection in every well first, "
-                                         "then one sweep per specimen in every well")
+                                         "then one sweep per well with all its specimens (multiple ROI)")
     run.log["run"]["specimens_per_well"] = specimens
     run.log["run"]["specimens"] = parts
     run.log["run"]["swept"] = {part: [] for part in parts}
@@ -1317,21 +1420,18 @@ def routine_two_passes_two_specimen(culture: C_Culture, specified_wells: list[in
         run.times["step2_total_s"] = _since(t_step2)
 
         # Step 3: one sweep per specimen found, saving the frames
-        print("\nStep 3: focal plane slicing, one sweep per specimen")
+        print("\nStep 3: focal plane slicing, one sweep per well, all its specimens at once")
         t_step3 = perf_counter()
         sweep_start, sweep_end = base_focus + SWEEP_DISTANCE, base_focus - SWEEP_DISTANCE
         for well in reversed(run.order):            # backwards: starts at the well where step 2 ended
             if well not in rois:
                 continue
-            w = run.well_log(well)
-            for number, roi in enumerate(rois[well], start=1):
-                if _sweep_well(run, well, roi, sweep_start, sweep_end, move_xy=number == 1, specimen=number):
-                    sweep_start, sweep_end = sweep_end, sweep_start   # next sweep goes the other way
+            if _sweep_well_specimens(run, well, rois[well], sweep_start, sweep_end):
+                sweep_start, sweep_end = sweep_end, sweep_start     # next sweep goes the other way
             # The pixel format changes only once in this approach, so it isn't counted per well
-            sweeps = [w[part]["step3"] for part in parts if "step3" in w.get(part, {})]
-            format_change_s = sum(s3.get("pixel_format_change_s", 0) for s3 in sweeps)
-            w["step2_plus_step3_s"] = round(w["step2"]["total_s"] + sum(s3["total_s"] for s3 in sweeps)
-                                            - format_change_s, 4)
+            w = run.well_log(well)
+            format_change_s = w["step3"].get("pixel_format_change_s", 0)
+            w["step2_plus_step3_s"] = round(w["step2"]["total_s"] + w["step3"]["total_s"] - format_change_s, 4)
             if format_change_s:
                 run.times["pixel_format_to_sweep_s"] = round(format_change_s, 4)
 
