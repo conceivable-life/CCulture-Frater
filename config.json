@@ -36,11 +36,11 @@
         "host": "zaber-145389.local"
     },
 
-    "front_dish_well_1_origin_x": 47.27,
-    "front_dish_well_1_origin_y": 20.155,
-    "front_dish_focus_position_z": 12.6,
-    "back_dish_well_1_origin_x": 48.48,
-    "back_dish_well_1_origin_y": 20.155,
-    "back_dish_focus_position_z": 12.6,
+    "front_dish_well_1_origin_x": 48.53,
+    "front_dish_well_1_origin_y": 19.8,
+    "front_dish_focus_position_z": 12.675,
+    "back_dish_well_1_origin_x": 48.53,
+    "back_dish_well_1_origin_y": 19.8,
+    "back_dish_focus_position_z": 12.4,
     "spacing": 7.575
 }

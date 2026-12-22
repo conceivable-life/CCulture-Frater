@@ -34,7 +34,7 @@ SAVE_DIR = Path(r"C:\Users\Diana\Documents\Culture")     # every run makes a Run
 CONFIG_PATH = Path(__file__).with_name("config.json")   # copied into each run's Log folder
 
 # Wells (numbered 1 to 12, as on the dish)
-SPECIFIED_WELLS = [1, 2, 5, 9, 12]                    # wells with a specimen; the external agent's list goes here
+SPECIFIED_WELLS = [1, 2, 4]                    # wells with a specimen; the external agent's list goes here
 OPTIMIZED_ORDER = [6, 10, 12, 9, 5, 2, 1, 4, 8, 11, 7, 3]   # order the wells are visited in (shortest path)
 SETTLE_TIME = 0.75                                      # s to wait after a move or ROI change before grabbing a frame
 FULL_CAPACITY_WELLS = 12                                # wells in a full dish; the times are also projected to this
@@ -68,7 +68,7 @@ SPECIMENS_PER_WELL = 2          # routine_two_passes_two_specimen: specimens loo
                                 # with its own ROI and sweep (every other routine looks for 1)
 
 # Step 3: focal plane slicing
-SWEEP_DISTANCE = 0.15           # mm, each sweep goes between base focus + this and base focus - this
+SWEEP_DISTANCE = 0.45           # mm, each sweep goes between base focus + this and base focus - this
 SWEEP_VELOCITY = 0.35           # mm/s
 SWEEP_ACCELERATION = 5.0        # mm/s^2
 SAVE_WORKERS = 4                # threads saving frames in the background while the routine moves on

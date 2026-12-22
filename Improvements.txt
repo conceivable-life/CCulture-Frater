@@ -6,8 +6,5 @@ Culture features:
     - (OPTIONAL) Get adaptable ROI
 
 HOY:
-    - Obtener posiciones XYZ de dish 1 y 2
-    - Probar dual camera two passes front and back para embryos (checar pozos)
-    - Probar multiple ROIs (Tests.py)
     - Probar multiple ROIs con ovulos (checar que pozos)
 
