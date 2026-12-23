@@ -303,7 +303,7 @@ class CameraAlvium():
             :rtype: any
             """
             if self.__in_use:
-                print(f"Camera {self._cam_id} is already in use.")
+                # Already open (e.g. by the stream): used as it is
                 return function(self, *args, **kwargs)
             with self.__system:
                 with self.__camera:
@@ -1025,7 +1025,7 @@ class CameraAlvium():
         Multiple ROI: the camera crops 2 to 4 separate regions of the sensor and sends them in one merged
         frame (split it with split_frame). regions = [[width, height, offset_x, offset_y], ...] in sensor
         (full-resolution) pixels; they must not overlap. Sizes and offsets are rounded down to the camera's
-        increment (8 px).
+        increments; a region smaller than the camera's minimum (608 px wide on the G5-2040) gets the minimum.
 
         The first call goes from single ROI to multiple ROI: it remembers the binning and ROI (for
         exit_multi_roi), turns off ReverseX / ReverseY and goes to binning 1. Later calls only move the
@@ -1083,8 +1083,10 @@ class CameraAlvium():
             selector.set(name)
             sub_x.set(0)                    # offsets to 0 first: the size limits are the sensor minus them
             sub_y.set(0)
-            sub_w.set(align(min(w, sub_w.get_range()[1]), sub_w))
-            sub_h.set(align(min(h, sub_h.get_range()[1]), sub_h))
+            # At least the camera's minimum (608 px wide on the G5-2040), else it refuses the size
+            (min_w, max_w), (min_h, max_h) = sub_w.get_range(), sub_h.get_range()
+            sub_w.set(max(min_w, align(min(w, max_w), sub_w)))
+            sub_h.set(max(min_h, align(min(h, max_h), sub_h)))
             sub_x.set(align(min(x, sub_x.get_range()[1]), sub_x))
             sub_y.set(align(min(y, sub_y.get_range()[1]), sub_y))
             if name != available[0]:        # Region0 is always on

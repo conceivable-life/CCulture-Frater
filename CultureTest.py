@@ -128,9 +128,9 @@ def _save_try_images(frame, steps, detection, gt_box, label, well_dir: Path) -> 
     cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 255, 255), max(1, 12 // b))
     R._write_frame(well_dir / f"{label}_frame.jpg",
                    draw_detection(annotated, detection.box_in_frame, detection.center_in_frame, detection.confidence,
-                                  label, detection.threshold, R.ROI_SIZE, size=R.DETECTION_IMAGE_SIZE, steps=steps))
+                                  label, detection.threshold, (R.ROI_WIDTH, R.ROI_HEIGHT), size=R.DETECTION_IMAGE_SIZE, steps=steps))
     R._write_frame(well_dir / f"{label}_steps.jpg",
-                   detection_steps_image(frame, steps, detection, label, R.ROI_SIZE))
+                   detection_steps_image(frame, steps, detection, label, (R.ROI_WIDTH, R.ROI_HEIGHT)))
     if SAVE_RAW_FRAMES:
         R._write_frame(well_dir / f"{label}_raw.png", frame)
 
@@ -277,7 +277,7 @@ def test_z_range_tolerance(culture: C_Culture, specified_wells: list[int] = None
     try:
         print(f"Folder: {out_dir}")
         settings = {"CultureTest": R._settings(sys.modules[__name__]), "SpecimenDetection": R._settings(SpecimenDetection),
-                    "Routine": {"DETECTION_CONFIDENCE": R.DETECTION_CONFIDENCE, "ROI_SIZE": R.ROI_SIZE,
+                    "Routine": {"DETECTION_CONFIDENCE": R.DETECTION_CONFIDENCE, "ROI_WIDTH": R.ROI_WIDTH, "ROI_HEIGHT": R.ROI_HEIGHT,
                                 "SETTLE_TIME": R.SETTLE_TIME}, "offsets_mm": offsets}
         (out_dir / "settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
 

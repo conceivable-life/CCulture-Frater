@@ -60,7 +60,8 @@ AUTOFOCUS_METRIC = "laplacian"                  # focus score: "laplacian" (vari
 # Steps 1 and 2: specimen detection (SpecimenDetection.py: cell-sized patch with a closed outline)
 DETECTION_CONFIDENCE = None     # confidence below this = no specimen, the well is skipped. None = the threshold
                                 # of SpecimenDetection's settings for the frame (BINNED 7.0, FULL_RES 2.1)
-ROI_SIZE = 450                  # px, square camera ROI centered on the detected specimen
+ROI_WIDTH = 608                 # px, camera ROI centered on the detected specimen (autofocus and sweeps, 1 or more
+ROI_HEIGHT = 600                # specimens). 608 is the narrowest region the camera takes in multiple ROI
 DETECTION_PIXEL_FORMAT = PixelFormat.Mono8  # format of every frame outside the sweeps (detection, autofocus)
 FULL_ROI_DIR_NAME = "Full ROI"  # Run_x/Full ROI/Well_x.png: one full-FOV 8-bit image (binned) per specified well,
                                 # found or not (the try that found the specimen, else the best try)
@@ -96,9 +97,8 @@ DETECTION_IMAGE_SIZE = 1128     # px, width of the saved detection frames (full 
 # Camera (Alvium G5-2040, full sensor 4512 x 4512)
 SENSOR_WIDTH = 4512
 SENSOR_HEIGHT = 4512
-ROI_SIZE_INC = 8                # ROI width and height must be multiples of this
-ROI_OFFSET_INC = 8              # ROI x and y offsets must be multiples of this
-ROI_MIN_SIZE = 8                # smallest ROI width / height allowed
+ROI_INC = 32                    # ROI offsets and the shared ROI's size are multiples of this, so the camera
+                                # doesn't have to round them (it takes widths in steps larger than 8 px)
 DETECTION_BINNING = 4           # binning at full field of view (detection, Full ROI images):
                                 # 4 = the 4512 px sensor read as 1128 x 1128
 SWEEP_BINNING = 1               # binning of the ROI on the specimen (autofocus, sweeps): 1 = full resolution
@@ -255,23 +255,16 @@ def _frame_stats(records: list, sweep: Sweep, fps) -> dict:
             "expected_frames": expected,
             "frames_missed": max(0, expected - len(records)) if expected is not None else None}
 
-def _valid_roi(box) -> list[int]:
+def _roi_around(center) -> list[int]:
     """
-    Converts a box (x, y, w, h) into a ROI the camera accepts: [width, height, offset_x, offset_y],
-    multiples of the increments and inside the sensor. It only grows, so the specimen is never cut off.
+    ROI of ROI_WIDTH x ROI_HEIGHT centered on center (x, y): [width, height, offset_x, offset_y], in sensor
+    pixels. Near the edge of the sensor it's moved inside, so the size is always the same.
     """
-    x, y, w, h = box
-    roi = []
-    for start, size, sensor in ((x, w, SENSOR_WIDTH), (y, h, SENSOR_HEIGHT)):
-        start = max(0, min(start, sensor))
-        offset = (start // ROI_OFFSET_INC) * ROI_OFFSET_INC                 # round the start down
-        length = -(-(start + size - offset) // ROI_SIZE_INC) * ROI_SIZE_INC  # round the size up
-        length = max(ROI_MIN_SIZE, min(length, sensor))
-        if offset + length > sensor:                                        # keep it inside the sensor
-            offset = ((sensor - length) // ROI_OFFSET_INC) * ROI_OFFSET_INC
-        roi.append((offset, length))
-    (x_offset, width), (y_offset, height) = roi
-    return [width, height, x_offset, y_offset]
+    offsets = []
+    for middle, size, sensor in ((center[0], ROI_WIDTH, SENSOR_WIDTH), (center[1], ROI_HEIGHT, SENSOR_HEIGHT)):
+        offset = max(0, min(int(middle) - size // 2, sensor - size))
+        offsets.append(offset // ROI_INC * ROI_INC)
+    return [ROI_WIDTH, ROI_HEIGHT, *offsets]
 
 def _save_detection_images(frame, steps, detections: list, labels: list, label: str, image_dir: Path) -> None:
     """
@@ -282,8 +275,9 @@ def _save_detection_images(frame, steps, detections: list, labels: list, label: 
     for detection, frame_label in zip(detections, labels):
         _write_frame(image_dir / f"{frame_label}_frame.jpg",
                      draw_detection(frame, detection.box_in_frame, detection.center_in_frame, detection.confidence,
-                                    frame_label, detection.threshold, ROI_SIZE, size=DETECTION_IMAGE_SIZE, steps=steps))
-    _write_frame(image_dir / f"{label}_steps.jpg", detection_steps_image(frame, steps, detections[0], label, ROI_SIZE))
+                                    frame_label, detection.threshold, (ROI_WIDTH, ROI_HEIGHT), size=DETECTION_IMAGE_SIZE, steps=steps))
+    _write_frame(image_dir / f"{label}_steps.jpg", detection_steps_image(frame, steps, detections[0], label,
+                                                                      (ROI_WIDTH, ROI_HEIGHT)))
 
 def _camera_full_fov(camera) -> list[int]:
     """Camera at full field of view for detection: DETECTION_BINNING, offsets 0. Returns the ROI it took."""
@@ -325,10 +319,24 @@ def _camera_on_specimens(camera, rois: list) -> tuple:
     # One ROI from the first to the last pixel of all the ROIs
     left, top = min(r[2] for r in rois), min(r[3] for r in rois)
     right, bottom = max(r[2] + r[0] for r in rois), max(r[3] + r[1] for r in rois)
+    right, bottom = -(-right // ROI_INC) * ROI_INC, -(-bottom // ROI_INC) * ROI_INC     # rounded up: nothing cut off
     _, _, x0, y0 = camera.set_binning_and_roi(1, [right - left, bottom - top, left, top])
     def cut(frame):
         return [frame[y - y0:y - y0 + h, x - x0:x - x0 + w].copy() for w, h, x, y in rois]
     return cut, "shared ROI", [list(r) for r in rois]
+
+def _grab(camera):
+    """A frame from the camera; an error that says so if it isn't giving any (instead of a None further on)."""
+    frame = camera.get_frame()
+    if frame is None:
+        raise RuntimeError("the camera isn't giving frames")
+    return frame
+
+def _stop_if_camera_lost(camera) -> None:
+    """After an error in a well: stops the routine if the camera doesn't answer, as every other well would fail too."""
+    if camera.framerate is None:        # the camera can't be read
+        raise RuntimeError("The camera stopped responding: routine stopped. Unplug and replug the camera (or its "
+                           "power) and restart the program before the next run")
 
 def _save_in_background(path: Path, frame) -> None:
     """Queues one frame to be saved by the saver threads (waited for by wait_for_saves)."""
@@ -341,7 +349,7 @@ def _find_specimens(camera, image_dir: Path = None, label: str = "", return_fram
                     specimens: int = 1) -> list[tuple[float, list[int] | None, dict]]:
     """
     Grabs a full-FOV frame (binned DETECTION_BINNING) and finds `specimens` specimens in it with
-    SpecimenDetection.locate_specimen. Returns one (confidence, ROI of ROI_SIZE x ROI_SIZE centered on it,
+    SpecimenDetection.locate_specimen. Returns one (confidence, ROI of ROI_WIDTH x ROI_HEIGHT centered on it,
     details for the log; details["passed"] says if it was found) per specimen, best first. The detections'
     coordinates and the ROIs are in full-resolution (sensor) pixels. Confidence 0 = no usable frame.
     If image_dir is given, the detection images are saved there in the background: <label>_frame.jpg and
@@ -364,7 +372,7 @@ def _find_specimens(camera, image_dir: Path = None, label: str = "", return_fram
     results = []
     for detection, frame_label in zip(detections, labels):
         center = detection.center
-        roi = _valid_roi((center[0] - ROI_SIZE // 2, center[1] - ROI_SIZE // 2, ROI_SIZE, ROI_SIZE))
+        roi = _roi_around(center)
         details = detection.to_log()
         details["roi"] = roi
         if image_dir is not None:
@@ -1004,6 +1012,7 @@ def _sweep_well(run: _Run, well: int, roi: list[int], sweep_start: float, sweep_
         log["run"]["skipped"][key] = f"error in step 3: {e!r}"
         w["result"] = "skipped: error in step 3"
         swept = False
+        _stop_if_camera_lost(camera)
     s3["total_s"] = _since(t_well)
     return swept
 
@@ -1034,11 +1043,11 @@ def _finish(run: _Run) -> None:
     except Exception as e:
         _log_error(log, "restoring the motors", e)
     for name, camera in run.cameras.items():
-        try:
-            _camera_to_detection(run, camera)
-            camera.stop_stream()
-        except Exception as e:
-            _log_error(log, f"restoring the {name} camera", e)
+        for restore in (lambda: _camera_to_detection(run, camera), camera.stop_stream):
+            try:                        # one by one: the stream is stopped even if the first fails
+                restore()
+            except Exception as e:
+                _log_error(log, f"restoring the {name} camera", e)
 
     try:
         # Time of the moves and captures, without the saving tail
@@ -1341,7 +1350,7 @@ def _sweep_well_specimens(run: _Run, well: int, rois: list, sweep_start: float, 
             s3["pixel_format_change_s"] = _since(t)
         sleep(SETTLE_TIME)
         s3["camera"] = _camera_state(camera)
-        cut(camera.get_frame())         # fails here, before the sweep, if the frames can't be cut
+        cut(_grab(camera))              # fails here, before the sweep, if there are no frames or they can't be cut
         s3["z_before_mm"] = round(z_motor.get_position(), 5)
 
         # One sweep, every specimen in every frame
@@ -1376,6 +1385,7 @@ def _sweep_well_specimens(run: _Run, well: int, rois: list, sweep_start: float, 
             log["run"]["skipped"][f"{well} {part}"] = f"error in step 3: {e!r}"
             w.setdefault(part, {})["result"] = "skipped: error in step 3"
         swept = False
+        _stop_if_camera_lost(camera)
     s3["total_s"] = _since(t_well)
     return swept
 
@@ -1419,7 +1429,7 @@ def routine_two_passes_two_specimen(culture: C_Culture, specified_wells: list[in
                 rois[well] = found
         run.times["step2_total_s"] = _since(t_step2)
 
-        # Step 3: one sweep per specimen found, saving the frames
+        # Step 3: one sweep per well, saving the frames of every specimen found
         print("\nStep 3: focal plane slicing, one sweep per well, all its specimens at once")
         t_step3 = perf_counter()
         sweep_start, sweep_end = base_focus + SWEEP_DISTANCE, base_focus - SWEEP_DISTANCE
@@ -1601,6 +1611,8 @@ def _sweep_well_dual(run: _Run, well: int, rois: dict, sweep_start: float, sweep
             log["run"]["skipped"][f"{well} {name}"] = f"error in step 3: {e!r}"
             w[name]["result"] = "skipped: error in step 3"
         swept = False
+        for name in rois:
+            _stop_if_camera_lost(run.cameras[name])
     s3["total_s"] = _since(t_well)
     return swept
 

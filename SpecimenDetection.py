@@ -336,13 +336,13 @@ def detect_specimen(image: np.ndarray, steps: dict = None, settings: DetectionSe
 
 # Display
 def draw_detection(image: np.ndarray, box, center, confidence: float, label: str = "",
-                   threshold: float = None, roi_size: int = 450, size: int = None,
+                   threshold: float = None, roi_size: tuple = (608, 600), size: int = None,
                    steps: dict = None) -> np.ndarray:
     """
     The frame with the detection drawn on it (BGR): green box = found, red = below threshold,
-    blue square = the ROI, yellow dots = outline (if steps given), gray circles = rejected
+    blue rectangle = the ROI, yellow dots = outline (if steps given), gray circles = rejected
     candidates (if steps given). Works for full-res and binned frames: box / center in pixels
-    of this image, roi_size in SENSOR pixels (the sweep ROI is always at binning 1).
+    of this image, roi_size = (width, height) in SENSOR pixels (the sweep ROI is always at binning 1).
     threshold None = the confidence threshold of the settings for this image width.
     size = output width in px (None = same as the image).
     """
@@ -380,8 +380,8 @@ def draw_detection(image: np.ndarray, box, center, confidence: float, label: str
     x, y, w, h = box
     cv2.rectangle(annotated, (s(x), s(y)), (s(x + w), s(y + h)), color, line)
     cx, cy = center
-    r = roi_size * u / 2
-    cv2.rectangle(annotated, (s(cx - r), s(cy - r)), (s(cx + r), s(cy + r)), (255, 0, 0), max(1, s(8 * u)))
+    rw, rh = roi_size[0] * u / 2, roi_size[1] * u / 2
+    cv2.rectangle(annotated, (s(cx - rw), s(cy - rh)), (s(cx + rw), s(cy + rh)), (255, 0, 0), max(1, s(8 * u)))
     cv2.putText(annotated, f"{label}  conf {confidence:.1f}{'' if found else '  NOT FOUND'}",
                 (s(60 * u), s(160 * u)), cv2.FONT_HERSHEY_SIMPLEX, max(0.4, 4 * u * factor), color, line)
     return annotated
@@ -473,7 +473,7 @@ def _panel(image: np.ndarray, title: str, size: int) -> np.ndarray:
     return np.vstack([bar, tile])
 
 def detection_steps_image(frame: np.ndarray, steps: dict, detection: Detection, label: str = "",
-                          roi_size: int = 450, tile_size: int = 320) -> np.ndarray:
+                          roi_size: tuple = (608, 600), tile_size: int = 320) -> np.ndarray:
     """
     2 x 3 grid (BGR) of what each stage did, for the log. steps = the dict locate_specimen filled.
        1 Frame + stage 1 candidates (numbered by stage 1 score)
@@ -540,7 +540,7 @@ def detection_steps_image(frame: np.ndarray, steps: dict, detection: Detection, 
 
     # 6. Zoom on the result
     fx, fy, fr = steps["circle"]
-    half = int(max(1.5 * cfg.max_radius, roi_size * u))
+    half = int(max(1.5 * cfg.max_radius, max(roi_size) * u))
     x0 = int(np.clip(fx - half, 0, max(w_img - 2 * half, 0)))
     y0 = int(np.clip(fy - half, 0, max(h_img - 2 * half, 0)))
     zoom = _to_view(gray)[y0:y0 + 2 * half, x0:x0 + 2 * half].copy()
@@ -554,8 +554,8 @@ def detection_steps_image(frame: np.ndarray, steps: dict, detection: Detection, 
     bx, by, bw, bh = detection.box_in_frame
     cv2.rectangle(zoom, q(bx, by), q(bx + bw, by + bh), color, 2)
     cx, cy = detection.center_in_frame
-    r = roi_size * u / 2
-    cv2.rectangle(zoom, q(cx - r, cy - r), q(cx + r, cy + r), (255, 0, 0), 2)
+    rw, rh = roi_size[0] * u / 2, roi_size[1] * u / 2
+    cv2.rectangle(zoom, q(cx - rw, cy - rh), q(cx + rw, cy + rh), (255, 0, 0), 2)
     panels.append(_panel(zoom, f"6 Result conf {detection.confidence:.1f} margin {detection.margin:.1f}x", tile_size))
 
     return np.vstack([np.hstack(panels[0:3]), np.hstack(panels[3:6])])
