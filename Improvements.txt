@@ -1,8 +1,5 @@
 Culture features:
     - 2 embryos in well 35mm
-    - 2 embryos in well 60mm
-    - D4 and D5 embryos
-    - (OPTIONAL) check fps with ROI of 570x570, 640x640 and 1024x1024
     - (OPTIONAL) Get adaptable ROI
 
 HOY:
