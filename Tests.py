@@ -230,7 +230,7 @@ def test_binning(camera_name: str = "frontal_camera"):
 
     # The routine's real switch, from a fresh camera (config.json settings), not streaming then streaming
     camera = CameraAlvium(**config[camera_name])
-    roi = [R.ROI_SIZE + 6, R.ROI_SIZE + 6, 2032, 2032]
+    roi = [R.ROI_WIDTH, R.ROI_HEIGHT, 1952, 1952]
     for streaming in (False, True):
         print(f"\n=== Routine switch, {'streaming' if streaming else 'not streaming'}: binning 4 full FOV -> binning 1 ROI {roi}")
         try:
@@ -248,10 +248,10 @@ def test_binning(camera_name: str = "frontal_camera"):
 
 # Multiple ROI test layouts, [[width, height, offset_x, offset_y], ...] in sensor pixels (4512 x 4512)
 MULTI_ROI_LAYOUTS = {
-    "side by side": [[456, 456, 1000, 2000], [456, 456, 3000, 2000]],
-    "stacked":      [[456, 456, 2000, 800], [456, 456, 2000, 3000]],
-    "diagonal":     [[456, 456, 800, 800], [456, 456, 3000, 3000]],
-    "diagonal, different sizes": [[456, 456, 800, 800], [600, 304, 2800, 3200]],
+    "side by side": [[608, 600, 992, 2000], [608, 600, 3008, 2000]],
+    "stacked":      [[608, 600, 1984, 800], [608, 600, 1984, 3000]],
+    "diagonal":     [[608, 600, 800, 800], [608, 600, 3008, 3000]],
+    "diagonal, different sizes": [[608, 600, 800, 800], [704, 304, 2816, 3200]],
 }
 MULTI_ROI_FEATURES = ("MultipleRegionEnable", "MultipleRegionArrangement", "SubRegionSelector", "SubRegionMode",
                       "SubRegionWidth", "SubRegionHeight", "SubRegionOffsetX", "SubRegionOffsetY",
