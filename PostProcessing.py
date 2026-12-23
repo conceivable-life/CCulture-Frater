@@ -702,5 +702,107 @@ def _plot_motion_focus_curves(results: list[dict], profile: dict, save_path: Pat
     plt.close(fig)
 
 
+# ---------- sensor dust: spots that are in the same place in every image ----------
+DUST_THRESHOLD = 0.04        # a pixel is dust if the empty image is this much darker than its smoothed self (4 %)
+DUST_MIN_AREA = 15           # px, smaller spots are noise
+DUST_GROW = 9                # px, the mask is grown by this much so the faint edge of each spot is included
+DUST_MAX_DEFICIT = 0.7       # the spot never takes away more than 70 % of the light, so the division can't blow up
+DUST_BLURS = (0, 2, 4, 6, 8, 10, 14, 18)        # px, blurs tried per spot (a spot can be softer in the image)
+DUST_STRENGTHS = (0.6, 0.8, 1.0, 1.2, 1.5, 2.0)  # strengths tried per spot (and darker or lighter)
+
+def _dust_flat_field(empty: np.ndarray) -> np.ndarray:
+    """
+    The empty image divided by its own smooth version: 1 everywhere, below 1 where a dust spot takes light away.
+    The smooth version (the vignetting) is a median on a 1/8 copy, so the spots don't pull it down.
+    """
+    empty = empty.astype(np.float32)
+    small = cv2.resize(empty, None, fx=1 / 8, fy=1 / 8, interpolation=cv2.INTER_AREA)
+    low, high = float(small.min()), float(small.max())
+    small_8 = np.round((small - low) / max(high - low, 1e-6) * 255).astype(np.uint8)  # medianBlur > 5 px needs uint8
+    small = cv2.medianBlur(small_8, 15).astype(np.float32) / 255 * (high - low) + low
+    small = cv2.GaussianBlur(small, (0, 0), 2)                                       # smooths the 8-bit steps
+    background = cv2.resize(small, (empty.shape[1], empty.shape[0]), interpolation=cv2.INTER_CUBIC)
+    return empty / np.maximum(background, 1e-6)
+
+def _fit_dust_spot(image: np.ndarray, deficit: np.ndarray) -> np.ndarray:
+    """
+    Best version of one spot's light loss for this image: the spot in the empty image can be softer or darker in
+    the image (different focus or light). Tries every blur x strength and keeps the one that leaves the flattest
+    background, measured as the smoothed high-pass of the corrected crop where the spot is.
+    """
+    best_cost, best = np.inf, deficit
+    for blur in DUST_BLURS:
+        blurred = cv2.GaussianBlur(deficit, (0, 0), blur) if blur else deficit
+        support = cv2.GaussianBlur(blurred, (0, 0), 3) > 0.005
+        if not support.any():
+            continue
+        for strength in DUST_STRENGTHS:
+            candidate = np.clip(strength * blurred, 0, DUST_MAX_DEFICIT)
+            corrected = image / (1 - candidate)
+            high_pass = corrected - cv2.GaussianBlur(corrected, (0, 0), 25)
+            cost = float(np.mean(np.abs(cv2.GaussianBlur(high_pass, (0, 0), 4)[support])))
+            if cost < best_cost:
+                best_cost, best = cost, candidate
+    return best
+
+def remove_sensor_dust(image: np.ndarray, empty: np.ndarray, fit_each_spot: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Removes the dust on the sensor from an image, using an empty image (nothing in the field of view, same camera)
+    taken with the same dust on it. The dust is what is in the same place in both images.
+
+    1. Finds the dust in the empty image: spots more than DUST_THRESHOLD darker than the empty image's smooth
+       background, at least DUST_MIN_AREA px. Only these spots are touched: the rest of the image (and its
+       vignetting) is left as it is.
+    2. Dust takes away a fraction of the light, so each spot is undone by dividing the image by how much light the
+       spot lets through there (the flat-field correction, only on the dust). The texture under the spot stays.
+    3. With fit_each_spot, each spot's blur and strength are fitted to the image, since dust that is sharp in the
+       empty image can be softer in another one (e.g. the big spot in the data matrix image).
+
+    image and empty: same size, one channel, uint8 or uint16 (read_image gives that).
+    Returns the cleaned image (same dtype) and the dust mask (uint8, 255 = dust).
+
+        image = read_image(Path(r"...\\DataMatrixFullFOV.png"))
+        empty = read_image(Path(r"...\\EmptyImage.png"))
+        cleaned, mask = remove_sensor_dust(image, empty)
+    """
+    if image.shape != empty.shape:
+        raise ValueError(f"The image {image.shape} and the empty image {empty.shape} must be the same size")
+    flat = _dust_flat_field(empty)
+    deficit = np.clip(1 - flat, 0, None)
+
+    # Dust spots: the flat field smoothed a bit, so pixel noise doesn't count as dust
+    is_dust = (cv2.GaussianBlur(flat, (0, 0), 2) < 1 - DUST_THRESHOLD).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(is_dust)
+    keep = np.zeros(count, bool)
+    keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= DUST_MIN_AREA
+    mask = cv2.dilate(keep[labels].astype(np.uint8),
+                      cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (DUST_GROW, DUST_GROW)))
+    # Light loss only on the dust, faded out at the edge of the mask so there's no seam
+    deficit *= cv2.GaussianBlur(mask.astype(np.float32), (0, 0), 3)
+
+    values = image.astype(np.float32)
+    loss = np.clip(deficit, 0, DUST_MAX_DEFICIT)
+    if fit_each_spot:
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        margin = 3 * max(DUST_BLURS) + 25
+        for i in range(1, count):
+            x, y, w, h = stats[i, :4]
+            x0, y0 = max(x - margin, 0), max(y - margin, 0)
+            x1, y1 = min(x + w + margin, image.shape[1]), min(y + h + margin, image.shape[0])
+            spot = deficit[y0:y1, x0:x1] * (labels[y0:y1, x0:x1] == i)
+            spot = cv2.GaussianBlur(spot, (0, 0), 1)
+            fitted = _fit_dust_spot(values[y0:y1, x0:x1], spot)
+            loss[y0:y1, x0:x1] = np.maximum(np.where(spot > 0, 0, loss[y0:y1, x0:x1]), fitted)
+
+    cleaned = values / (1 - loss)
+    top = np.iinfo(image.dtype).max if np.issubdtype(image.dtype, np.integer) else None
+    cleaned = np.clip(np.round(cleaned), 0, top).astype(image.dtype) if top else cleaned.astype(image.dtype)
+    return cleaned, mask * 255
+
 if __name__ == "__main__":
-    analyze_sweep_motion(r"C:\Users\rober\Downloads\Culture Focus sweeps")
+    folder = Path(r"C:\Users\rober\Downloads\Utils\CleaningofDataMatrix")
+    image = read_image(folder / "DataMatrixFullFOV.png")   # the image to clean
+    empty = read_image(folder / "EmptyImage.png")          # same camera, nothing in view
+    cleaned, mask = remove_sensor_dust(image, empty)
+    write_image(folder / "DataMatrixFullFOV_dust_removed.png", cleaned)
+    write_image(folder / "DustMask.png", mask)
